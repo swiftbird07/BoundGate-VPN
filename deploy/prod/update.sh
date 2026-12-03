@@ -9,16 +9,20 @@
 #                                     verify, pull and write .env, but start
 #                                     nothing: what setup.sh does first
 #
-# What it does: looks up the latest release (on GitHub, anonymously; or through
-# the release API of a Gitea instance), downloads manifest.json and manifest.json.sig, verifies the signature against the
-# release keys next to this script (ssh-keygen -Y verify, namespace
-# boundgate-release) and refuses anything else. Then, only if that release is
-# newer than what runs here:
+# What it does: follows a release channel (docs/RELEASES.md), beta or stable,
+# on GitHub (anonymously) or through the release API of a Gitea instance. A
+# channel is a pointer, <channel>.json in the release channel-<channel>, signed
+# by a release key when the channel moved (ssh-keygen -Y verify, namespace
+# boundgate-channel, never a release's); it names a release and the SHA-256 of
+# its manifest. That manifest must have exactly that SHA-256 and its own
+# signature (namespace boundgate-release); anything else is refused. Then, only
+# if that release is newer than what runs here:
 #   MODE=compose (default)  pulls the image BY THE DIGEST the signed manifest
 #       names - not a tag somebody could move -, writes BOUNDGATE_IMAGE (and
+#       BOUNDGATE_CONTROL_IMAGE where the compose file runs the control image,
 #       BOUNDGATE_PROXY_IMAGE where the reverse proxy module runs beside) and
 #       BOUNDGATE_RELEASE to .env, `docker compose up -d`, and goes back to the
-#       previous image if the containers do not stay up.
+#       previous images if the containers do not stay up.
 #   MODE=binaries  downloads boundgate-<v>-linux-<arch>.tar.gz, checks size and
 #       SHA-256 against the manifest, installs into INSTALL_DIR and runs
 #       RESTART_CMD.
@@ -33,6 +37,7 @@
 # keeps the kit as it is; so does RELEASE_KEYS pointing elsewhere.
 #
 # Settings: environment, or a file update.env next to the compose file:
+#   BOUNDGATE_CHANNEL            beta or stable      (beta)
 #   BOUNDGATE_UPDATE_SOURCE      github or gitea     (github; gitea if only a URL is set)
 #   BOUNDGATE_UPDATE_URL         the Gitea instance  (github: https://github.com)
 #   BOUNDGATE_UPDATE_REPO        owner/name          (swiftbird07/BoundGate-VPN)
@@ -40,9 +45,11 @@
 #   BOUNDGATE_IMAGE_REPO         pull the image from this repository instead of the one
 #                                the manifest names (a mirror, your own registry); the
 #                                digest is the signed one either way
-#   BOUNDGATE_MIN_RELEASE        the oldest release a host with nothing recorded yet may
+#   BOUNDGATE_CONTROL_IMAGE_REPO the same for the control image, BOUNDGATE_PROXY_IMAGE_REPO
+#                                for the reverse proxy image
+#   BOUNDGATE_MIN_RELEASE       the oldest release a host with nothing recorded yet may
 #                                start with (setup.sh writes the version it set up); never
-#                                lower than KIT_FLOOR below
+#                                lower than the channel's floor below
 #   RELEASE_KEYS                 public keys         (release_keys next to this script)
 #   COMPOSE_DIR                  the kit directory   (the current directory)
 #   MODE, INSTALL_DIR (/usr/local/bin), RESTART_CMD (systemctl restart boundgate-node)
@@ -50,10 +57,12 @@
 # to do, 1 failed (cron mails the output).
 set -eu
 # The oldest release this kit accepts where nothing is recorded yet (a fresh
-# install): otherwise a server shown an old signed release as the latest
-# would start on it, with whatever that release had to fix. release.sh refuses
-# to tag a release while this is older than the previous one.
-KIT_FLOOR=v0.2.5
+# install), one per channel: otherwise a server shown an old signed pointer
+# would start on its release, with whatever that release had to fix.
+# release.sh refuses to tag while the floor of the line it releases is older
+# than that line's last release.
+KIT_FLOOR=v0.3.0
+KIT_FLOOR_STABLE=v0.2.7
 ARGS0=$*   # for the restart as a new script: -q and an action, never anything with spaces
 QUIET=; [ "${1:-}" != "-q" ] || { QUIET=1; shift; }
 ACTION=${1:-apply}
@@ -69,6 +78,8 @@ case "$SOURCE" in
 esac
 URL=${URL%/}
 REPO=${BOUNDGATE_UPDATE_REPO:-swiftbird07/BoundGate-VPN}
+CHANNEL=${BOUNDGATE_CHANNEL:-beta}
+case "$CHANNEL" in beta|stable) ;; *) echo "update: BOUNDGATE_CHANNEL must be beta or stable, not $CHANNEL" >&2; exit 1 ;; esac
 TOKEN_FILE=${BOUNDGATE_UPDATE_TOKEN_FILE:-}
 RELEASE_KEYS=${RELEASE_KEYS:-$HERE/release_keys}
 MODE=${MODE:-compose}
@@ -78,6 +89,18 @@ DOCKER=${DOCKER:-docker}
 
 say() { [ -n "$QUIET" ] || echo "$*"; }
 die() { echo "update: $*" >&2; exit 1; }
+# the daemons' own update check reads its channel from their configuration,
+# not from here: a stable host whose node.yaml or hub.yaml names none asks
+# beta (setup.sh writes the line since v0.4.0, v0.2.8 on stable)
+# On stderr, also with -q: cron mails it. Once a run, not again after the
+# kit's own restart.
+if [ "$CHANNEL" = stable ] && [ -z "${BOUNDGATE_KIT_RESTARTED:-}" ]; then
+  for f in "$COMPOSE_DIR/node.yaml" "$COMPOSE_DIR/hub.yaml"; do
+    if [ -f "$f" ] && ! grep -Eq '^update:.*channel: *["'"'"']?stable|^  channel: *["'"'"']?stable' "$f"; then
+      echo "update: note: $(basename "$f") has no update: {channel: stable}; its daemon checks the beta channel for updates. Add the line (docs/DEPLOY.md, \"An install from before v0.4.0\")" >&2
+    fi
+  done
+fi
 for t in curl jq ssh-keygen; do command -v $t >/dev/null 2>&1 || die "$t is needed"; done
 # https, or plain http to this machine only (tests, a tunnel): the host exactly
 # localhost, 127.0.0.1 or [::1], a numeric port, a plain path - not
@@ -111,29 +134,51 @@ fetch() { # fetch URL FILE
   curl -fsSL --proto '=https,http' --max-time 300 -o "$2" "$1"
 }
 VPAT='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-if [ "$SOURCE" = github ]; then
-  # the website, not the API: <repo>/releases/latest redirects to the tag, the
-  # files are at <repo>/releases/download/<tag>/<name>. No token, no rate limit.
-  LOC=$(curl -fsS --proto '=https,http' --max-time 60 -o /dev/null -w '%{redirect_url}' "$URL/$REPO/releases/latest") || die "cannot reach $URL/$REPO (no such repository, or it is private)"
-  case "$LOC" in */releases/tag/*) TAG=${LOC##*/releases/tag/} ;; *) die "$URL/$REPO has no release yet" ;; esac
-  echo "$TAG" | grep -Eq "$VPAT" || die "the latest release of $REPO is not a version: $TAG"
-  asset_url() { echo "$URL/$REPO/releases/download/$TAG/$1"; }
-else
-  fetch "$URL/api/v1/repos/$REPO/releases/latest" "$WORK/release.json" || die "cannot read the latest release from $URL (does it want a login? BOUNDGATE_UPDATE_TOKEN_FILE)"
-  TAG=$(jq -r '.tag_name // empty' "$WORK/release.json")
-  asset_url() { jq -r --arg n "$1" '.assets[]? | select(.name == $n) | .browser_download_url' "$WORK/release.json" | head -1; }
-fi
-MURL=$(asset_url manifest.json); SURL=$(asset_url manifest.json.sig)
-[ -n "$TAG" ] && [ -n "$MURL" ] && [ -n "$SURL" ] || die "release ${TAG:-?} has no signed manifest"
-fetch "$MURL" "$WORK/manifest.json" && fetch "$SURL" "$WORK/manifest.json.sig" || die "release $TAG has no signed manifest"
+HEX64='^[0-9a-f]{64}$'
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else openssl dgst -sha256 -r "$1" | cut -d' ' -f1; fi; }
 
 # -- the one place where trust comes from
 [ -s "$RELEASE_KEYS" ] || die "no release keys at $RELEASE_KEYS"
 grep -v '^[[:space:]]*#' "$RELEASE_KEYS" | grep . | sed 's/^/boundgate-release /' > "$WORK/allowed"
 [ -s "$WORK/allowed" ] || die "$RELEASE_KEYS names no key"
-ssh-keygen -Y verify -f "$WORK/allowed" -I boundgate-release -n boundgate-release -s "$WORK/manifest.json.sig" < "$WORK/manifest.json" >/dev/null 2>&1 \
-  || die "the manifest of $TAG is not signed by a release key: refusing"
+verify() { # verify NAMESPACE FILE: FILE.sig is an SSHSIG of a release key in NAMESPACE
+  ssh-keygen -Y verify -f "$WORK/allowed" -I boundgate-release -n "$1" -s "$2.sig" < "$2" >/dev/null 2>&1
+}
+
+# release TAG: makes asset_url name the files of that release.
+# GitHub: the website, not the API: no token, no rate limit; the files are at
+# <repo>/releases/download/<tag>/<name>. Gitea: the release API by tag.
+release() {
+  TAG=$1
+  if [ "$SOURCE" = github ]; then
+    asset_url() { echo "$URL/$REPO/releases/download/$TAG/$1"; }
+    return 0
+  fi
+  rm -f "$WORK/release.json"
+  fetch "$URL/api/v1/repos/$REPO/releases/tags/$TAG" "$WORK/release.json" || return 1
+  jq -e --arg t "$TAG" '.tag_name == $t and (.draft | not)' "$WORK/release.json" >/dev/null || return 1
+  asset_url() { jq -r --arg n "$1" '.assets[]? | select(.name == $n) | .browser_download_url' "$WORK/release.json" | head -1; }
+}
+
+# -- the channel: a pointer signed when it moved (namespace boundgate-channel,
+# never a release's), naming a release and its manifest's SHA-256
+release "channel-$CHANNEL" || die "cannot read channel $CHANNEL from $URL/$REPO (not published there yet, or the instance wants a login: BOUNDGATE_UPDATE_TOKEN_FILE)"
+P="$WORK/$CHANNEL.json"
+u=$(asset_url "$CHANNEL.json"); us=$(asset_url "$CHANNEL.json.sig")
+[ -n "$u" ] && [ -n "$us" ] && fetch "$u" "$P" && fetch "$us" "$P.sig" || die "channel $CHANNEL has no signed pointer"
+verify boundgate-channel "$P" || die "the pointer of channel $CHANNEL is not signed by a release key: refusing"
+jq -e --arg c "$CHANNEL" '(keys - ["channel","created","manifest_sha256","type","version"] == []) and .type == "boundgate-channel" and .channel == $c' "$P" >/dev/null \
+  || die "the signed pointer is not one of channel $CHANNEL: refusing"
+PVERSION=$(jq -r .version "$P"); PSUM=$(jq -r .manifest_sha256 "$P")
+echo "$PVERSION" | grep -Eq "$VPAT" && echo "$PSUM" | grep -Eq "$HEX64" || die "the pointer of channel $CHANNEL names no usable release"
+
+# -- the release it names
+release "$PVERSION" || die "channel $CHANNEL points to $PVERSION, which $URL/$REPO does not offer"
 M="$WORK/manifest.json"
+MURL=$(asset_url manifest.json); SURL=$(asset_url manifest.json.sig)
+[ -n "$MURL" ] && [ -n "$SURL" ] && fetch "$MURL" "$M" && fetch "$SURL" "$M.sig" || die "release $TAG has no signed manifest"
+[ "$(sha256 "$M")" = "$PSUM" ] || die "the manifest of $TAG is not the one channel $CHANNEL names: refusing"
+verify boundgate-release "$M" || die "the manifest of $TAG is not signed by a release key: refusing"
 VERSION=$(jq -r 'select(.type == "boundgate-release") | .version // empty' "$M")
 echo "$VERSION" | grep -Eq "$VPAT" || die "the signed manifest has no usable version"
 [ "$VERSION" = "$TAG" ] || die "release $TAG carries the signed manifest of $VERSION: refusing"
@@ -153,19 +198,20 @@ if [ "$MODE" = binaries ]; then CUR=$(cat "$INSTALL_DIR/.boundgate-release" 2>/d
 UPTODATE=
 if [ -n "$CUR" ]; then
   if ! newer "$CUR" "$VERSION"; then
-    # an older release offered as the latest brings nothing, not even its kit
-    if newer "$VERSION" "$CUR"; then say "up to date: $CUR (latest release $VERSION)"; exit 0; fi
+    # an older release brings nothing, not even its kit: after a switch from
+    # beta to stable the host stays where it is until stable passes it
+    if newer "$VERSION" "$CUR"; then say "staying on $CUR: channel $CHANNEL is on the older $VERSION"; exit 0; fi
     UPTODATE=1
   fi
 else
   # nothing recorded: a fresh install starts no older than this kit
-  FLOOR=$KIT_FLOOR
+  FLOOR=$KIT_FLOOR; [ "$CHANNEL" != stable ] || FLOOR=$KIT_FLOOR_STABLE
   if [ -n "${BOUNDGATE_MIN_RELEASE:-}" ]; then
     echo "$BOUNDGATE_MIN_RELEASE" | grep -Eq "$VPAT" || die "BOUNDGATE_MIN_RELEASE must be vMAJOR.MINOR.PATCH, got $BOUNDGATE_MIN_RELEASE"
     if newer "$FLOOR" "$BOUNDGATE_MIN_RELEASE"; then FLOOR=$BOUNDGATE_MIN_RELEASE; fi
   fi
   if newer "$VERSION" "$FLOOR"; then
-    die "the latest release offered is $VERSION, older than $FLOOR, which this kit starts with at least: refusing (an old release offered as the latest is a rollback)"
+    die "channel $CHANNEL offers $VERSION, older than $FLOOR, which this kit starts $CHANNEL with at least: refusing (an old pointer offered as the current one is a rollback)"
   fi
 fi
 
@@ -202,7 +248,7 @@ kit
 # pin writes .env even then: setup.sh asks for it after adding the reverse
 # proxy module to a node on the latest release, whose BOUNDGATE_PROXY_IMAGE
 # is missing until then
-if [ -n "$UPTODATE" ] && [ "$ACTION" != pin ]; then say "up to date: $CUR (latest release $VERSION)"; exit 0; fi
+if [ -n "$UPTODATE" ] && [ "$ACTION" != pin ]; then say "up to date: $CUR (channel $CHANNEL)"; exit 0; fi
 if [ "$ACTION" = check ]; then echo "update available: ${CUR:-unknown} -> $VERSION"; exit 0; fi
 
 if [ "$MODE" = binaries ]; then
@@ -236,6 +282,31 @@ echo "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$' && [ -n "$REF" ] || die "the s
 REF=${BOUNDGATE_IMAGE_REPO:-$REF}
 case "$REF" in *[!A-Za-z0-9./:_-]*) die "bad image reference" ;; esac
 IMAGE="$REF@$DIGEST"
+[ -f "$COMPOSE_DIR/docker-compose.yml" ] || die "no docker-compose.yml in $COMPOSE_DIR (COMPOSE_DIR, or MODE=binaries)"
+# the control plane and the mux of an all-in-one kit run the control image
+# (#22), the one the manifest names under images.control, pinned as
+# BOUNDGATE_CONTROL_IMAGE: where the compose file uses it. An all-in-one
+# kit from before the split runs them from BOUNDGATE_IMAGE, which still
+# carries them (docs/RELEASES.md, "Two images")
+CONTROL_IMAGE=
+if grep -qF '${BOUNDGATE_CONTROL_IMAGE' "$COMPOSE_DIR/docker-compose.yml"; then
+  CREF=$(jq -r '.images.control.ref // empty' "$M"); CDIGEST=$(jq -r '.images.control.digest // empty' "$M")
+  echo "$CDIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$' && [ -n "$CREF" ] || die "the signed manifest names no control image ($VERSION is older than the control image, which this kit's docker-compose.yml runs?); nothing was changed"
+  # a host on a mirror for the node image that moved to this compose file
+  # without naming one for the control image pulls it from the manifest's
+  # repository, which may be what the mirror is there to avoid
+  if [ -n "${BOUNDGATE_IMAGE_REPO:-}" ] && [ -z "${BOUNDGATE_CONTROL_IMAGE_REPO:-}" ]; then
+    say "BOUNDGATE_IMAGE_REPO is set, BOUNDGATE_CONTROL_IMAGE_REPO is not: the control image comes from $CREF, not from a mirror (docs/DEPLOY.md, \"An install from before the control image\")"
+  fi
+  CREF=${BOUNDGATE_CONTROL_IMAGE_REPO:-$CREF}
+  case "$CREF" in *[!A-Za-z0-9./:_-]*) die "bad image reference" ;; esac
+  CONTROL_IMAGE="$CREF@$CDIGEST"
+elif grep -qF '"boundgate-control"' "$COMPOSE_DIR/docker-compose.yml"; then
+  # an all-in-one kit from before the split: it works with this release,
+  # whose node image still carries control plane and mux; a later one drops
+  # them (docs/RELEASES.md, "Two images")
+  say "$COMPOSE_DIR/docker-compose.yml runs the control plane and the mux from the node image, which a later release drops: move to the all-in-one kit's new docker-compose.yml now (docs/DEPLOY.md, \"An install from before the control image\")"
+fi
 # the reverse proxy module beside the node (reverse-proxy.yaml next to the
 # compose file, docs/REVERSE-PROXY.md) runs the other image of the release:
 # the one the manifest names under images, pinned as BOUNDGATE_PROXY_IMAGE
@@ -252,13 +323,14 @@ if [ -f "$COMPOSE_DIR/reverse-proxy.yaml" ]; then
   case "$PREF" in *[!A-Za-z0-9./:_-]*) die "bad image reference" ;; esac
   PROXY_IMAGE="$PREF@$PDIGEST"
 fi
-[ -f "$COMPOSE_DIR/docker-compose.yml" ] || die "no docker-compose.yml in $COMPOSE_DIR (COMPOSE_DIR, or MODE=binaries)"
 $DOCKER pull -q "$IMAGE" >/dev/null || die "cannot pull $IMAGE"
+[ -z "$CONTROL_IMAGE" ] || $DOCKER pull -q "$CONTROL_IMAGE" >/dev/null || die "cannot pull $CONTROL_IMAGE"
 [ -z "$PROXY_IMAGE" ] || $DOCKER pull -q "$PROXY_IMAGE" >/dev/null || die "cannot pull $PROXY_IMAGE"
 touch "$ENVFILE"; cp "$ENVFILE" "$ENVFILE.before-update"
-{ grep -v '^BOUNDGATE_IMAGE=\|^BOUNDGATE_PROXY_IMAGE=\|^BOUNDGATE_RELEASE=' "$ENVFILE.before-update" || true
-  echo "BOUNDGATE_IMAGE=$IMAGE"; [ -z "$PROXY_IMAGE" ] || echo "BOUNDGATE_PROXY_IMAGE=$PROXY_IMAGE"; echo "BOUNDGATE_RELEASE=$VERSION"; } > "$ENVFILE"
-if [ "$ACTION" = pin ]; then rm -f "$ENVFILE.before-update"; echo "pinned $VERSION ($IMAGE${PROXY_IMAGE:+, $PROXY_IMAGE})"; exit 0; fi
+{ grep -v '^BOUNDGATE_IMAGE=\|^BOUNDGATE_CONTROL_IMAGE=\|^BOUNDGATE_PROXY_IMAGE=\|^BOUNDGATE_RELEASE=' "$ENVFILE.before-update" || true
+  echo "BOUNDGATE_IMAGE=$IMAGE"; [ -z "$CONTROL_IMAGE" ] || echo "BOUNDGATE_CONTROL_IMAGE=$CONTROL_IMAGE"
+  [ -z "$PROXY_IMAGE" ] || echo "BOUNDGATE_PROXY_IMAGE=$PROXY_IMAGE"; echo "BOUNDGATE_RELEASE=$VERSION"; } > "$ENVFILE"
+if [ "$ACTION" = pin ]; then rm -f "$ENVFILE.before-update"; echo "pinned $VERSION ($IMAGE${CONTROL_IMAGE:+, $CONTROL_IMAGE}${PROXY_IMAGE:+, $PROXY_IMAGE})"; exit 0; fi
 up() { (cd "$COMPOSE_DIR" && $DOCKER compose up -d --remove-orphans >/dev/null 2>&1); }
 healthy() { # every container of the project running, none restarting
   sleep "${SETTLE:-20}"

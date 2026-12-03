@@ -3,7 +3,8 @@
 # proxy as a spoke, and this one beside it takes clients for the internet.
 #
 # It runs in a network namespace of its own: two nodes in the host's would
-# both claim the route of the overlay pool and the default route's halves.
+# both claim the route of the overlay pool and the pieces of the default
+# route (0.0.0.0/1, 128.0.0.0/2, 192.0.0.0/3).
 # Its port is published; the clients' addresses reach it (Docker's DNAT
 # keeps them), and what leaves for the internet is translated twice, by the
 # node into this namespace's address and by Docker into the host's.

@@ -50,3 +50,12 @@ admin:
 # proxy:
 #   enabled: true
 #   crs_updates: true              # ask GitHub for Core Rule Set releases; false: move the channel by hand
+# The globe of the Mesh page draws what the exit nodes carry by destination
+# country (docs/MESH.md). The exit nodes report destination prefixes (/24,
+# /48), and this control plane maps them to countries with its own GeoLite2
+# database, fetched weekly with a MaxMind license key into geoip/ beside the
+# database. Without a key file the counts come without a country and the
+# globe draws them as sparks.
+# geoip:
+#   maxmind_license_key_file: /var/lib/boundgate/maxmind.key   # state/control/maxmind.key: one line, 0600, owner 65532 (the control plane's user)
+#   edition: GeoLite2-Country

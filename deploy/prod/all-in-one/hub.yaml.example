@@ -25,6 +25,12 @@ behind_mux:
 # Needed when this hub is an exit node for iPhones: with the default route in the tunnel iOS takes
 # its resolvers from the tunnel only and resolves nothing without them (docs/IOS.md).
 # dns: [10.20.0.1]
+# The names of reverse proxy sites under these suffixes are answered by this hub itself, with the
+# overlay address of the proxy node that serves the site, so that a device of the overlay reaches
+# the site through the tunnel and a group, node or tag rule can match it (docs/REVERSE-PROXY.md).
+# The hub then offers its own overlay address as the resolver and passes every other name to `dns`
+# (needed). Default: off. Devices in the proxy's own LAN then go through the hub too.
+# site_dns: [nas.home]
 # Only for Android's Always-on VPN with "Block connections without VPN" (docs/ANDROID.md): a device
 # without a user session gets a tunnel that reaches these destinations only, so that its browser
 # can sign in. List the IdP's addresses (DNS comes from `dns` above).

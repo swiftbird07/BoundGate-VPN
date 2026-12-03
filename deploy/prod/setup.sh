@@ -9,19 +9,27 @@
 #   curl -fsSLO https://raw.githubusercontent.com/swiftbird07/BoundGate-VPN/main/deploy/prod/setup.sh
 #   less setup.sh && sh setup.sh
 #
-# Three kinds of setup (docs/DEPLOY.md, docs/REVERSE-PROXY.md):
-#   1  control plane and a hub on one server, sharing port 443 (the first server)
-#   2  one node: a subnet router, an exit node, another hub, or a workload endpoint
-#   3  the reverse proxy module beside a node: nginx with ModSecurity in front of
-#      this host's web services (with a node first, where there is none yet)
+# The kinds of setup (docs/DEPLOY.md, docs/REVERSE-PROXY.md), by number or name:
+#   1  aio-basic: control plane and a hub on one server, sharing port 443 (the
+#      first server)
+#   2  node: a subnet router, an exit node, another hub, or a workload endpoint
+#   3  reverse-proxy: a node and beside it the reverse proxy module, nginx with
+#      ModSecurity in front of this host's web services
+#   4  module: the reverse proxy module for the node already set up here
+#   5  aio-full: aio-basic and a reverse proxy on the same server, all on port
+#      443; nginx owns TCP 443 and passes control plane and hub through, the
+#      hub runs in a network of its own (deploy/prod/all-in-one/docker-compose.full.yml)
 #
 # It writes files in the directory you name and, if you say so, a cron file. It
 # changes nothing else on the host, keeps every file that already exists, and
 # can be run again. What it cannot do for you: the DNS record, the firewall
 # (TCP and UDP 443), the OIDC application at your identity provider.
 #
+# BOUNDGATE_CHANNEL=stable sets up a server that follows the stable channel
+# instead of beta (docs/RELEASES.md): its files, its image, its updates.
+#
 # Settings for unusual cases: BOUNDGATE_REF (a tag or branch instead of the
-# latest release), BOUNDGATE_REPO (owner/name on GitHub), BOUNDGATE_KIT_URL
+# channel's release), BOUNDGATE_REPO (owner/name on GitHub), BOUNDGATE_KIT_URL
 # (where deploy/prod is served from), BOUNDGATE_SETUP_INPUT (answers from a
 # file, one per line, instead of the terminal).
 set -eu
@@ -62,10 +70,15 @@ secret() { # secret VAR QUESTION: not echoed; may stay empty
   eval "$1=\$_s"
 }
 
+# DNS names are case-insensitive, the control plane, the mux and the reverse
+# proxy compare them in lower case (registry.HostName refuses capitals)
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
 HOSTNAME_RE='^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'
 NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 URL_RE='^https://[A-Za-z0-9._~:/%-]+$'
 CIDR_RE='^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$'
+IP4_RE='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}'
+DNS_RE="^(none|$IP4_RE([ ,]+$IP4_RE)*)\$"
 
 # keep FILE if it exists; otherwise write stdin to it
 write_new() {
@@ -79,7 +92,8 @@ WORKER_UID=65531
 # the reverse proxy module beside a node (module_uid in node.yaml)
 MODULE_UID=65533
 # own UID DIR...: hands directories (relative to the kit directory) to UID. As
-# root with chown; otherwise with the kit's image, since whoever may use docker
+# root with chown; otherwise with the kit's node image (its busybox has chown;
+# the control image has no program but its own), since whoever may use docker
 # may do that anyway.
 # Only a directory that is not UID's yet, on the first run: later, what is in
 # it is the containers' doing. A worker of privilege separation may create
@@ -205,29 +219,41 @@ main() {
   open_input
   TMPD=$(mktemp -d); trap 'rm -rf "$TMPD"' EXIT
 
-  # ---- which files: those of the latest release, so that they fit the image ----
+  # ---- which files: those of the channel's release, so that they fit the image ----
+  CHANNEL=${BOUNDGATE_CHANNEL:-beta}
+  case "$CHANNEL" in beta|stable) ;; *) die "BOUNDGATE_CHANNEL must be beta or stable, not $CHANNEL" ;; esac
+  TAG=latest; [ "$CHANNEL" != stable ] || TAG=stable   # the image tag that follows the channel; latest is beta
   REF=${BOUNDGATE_REF:-}
   if [ -z "$REF" ]; then
-    loc=$(curl -fsS -o /dev/null -w '%{redirect_url}' "https://github.com/$REPO/releases/latest") || die "cannot reach https://github.com/$REPO"
-    case "$loc" in */releases/tag/v[0-9]*) REF=${loc##*/releases/tag/} ;; *) die "https://github.com/$REPO has no release yet" ;; esac
-    printf '%s' "$REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die "the latest release is not a version: $REF"
+    # the pointer only picks the files here: update.sh verifies its signature
+    # before anything is pulled, and starts no older than this release
+    ptr=$(curl -fsSL "https://github.com/$REPO/releases/download/channel-$CHANNEL/$CHANNEL.json") || die "cannot read channel $CHANNEL from https://github.com/$REPO"
+    REF=$(printf '%s\n' "$ptr" | sed -n 's/.*"version": *"\(v[0-9][0-9.]*\)".*/\1/p' | head -1)
+    printf '%s' "$REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die "channel $CHANNEL names no release"
   fi
   KIT=${BOUNDGATE_KIT_URL:-https://raw.githubusercontent.com/$REPO/$REF/deploy/prod}
 
   say ""
-  say "BoundGate setup ($REF)"
+  say "BoundGate setup ($REF, channel $CHANNEL)"
   say ""
-  say "  1  control plane and hub on this server (the first server of an installation)"
-  say "  2  a node on this server: subnet router, exit node, another hub, or workload endpoint"
-  say "  3  a new reverse proxy on this server: a node, and beside it the reverse proxy module (nginx with"
-  say "     ModSecurity in front of its web services, run from the control plane)"
-  say "  4  the reverse proxy module for the node already set up on this server (it keeps its identity)"
-  ask KIND "What do you want to set up?" 1 '^[1234]$' "1, 2, 3 or 4"
+  say "  1  aio-basic: control plane and hub on this server (the first server of an installation)"
+  say "  2  node: a node on this server: subnet router, exit node, another hub, or workload endpoint"
+  say "  3  reverse-proxy: a new reverse proxy on this server: a node, and beside it the reverse proxy"
+  say "     module (nginx with ModSecurity in front of its web services, run from the control plane)"
+  say "  4  module: the reverse proxy module for the node already set up on this server (it keeps its identity)"
+  say "  5  aio-full: control plane, hub and a reverse proxy on this server, all on port 443; nginx serves"
+  say "     the sites and passes the control plane and the hub through"
+  ask KIND "What do you want to set up?" 1 '^([1-5]|aio-basic|node|reverse-proxy|module|aio-full)$' "1 to 5, or its name"
+  case "$KIND" in aio-basic) KIND=1 ;; node) KIND=2 ;; reverse-proxy) KIND=3 ;; module) KIND=4 ;; aio-full) KIND=5 ;; esac
+  # aio-full is aio-basic in the directory, with the hub in a network of its
+  # own, and a reverse proxy (3) in its proxy/
+  FULL=
+  if [ "$KIND" = 5 ]; then FULL=1; KIND=1; full_preflight; fi
   ask DIR "Directory for the configuration and state" /opt/boundgate '^/[A-Za-z0-9._/-]+$' "an absolute path without spaces"
   mkdir -p "$DIR" || die "cannot create $DIR"
   cd "$DIR"
   # what the questions below may set (set -u: next_steps reads them)
-  NEW_IDENTITY=; PROFILE=; PROFILES_DIR=; RESOLVER=
+  NEW_IDENTITY=; PROFILE=; PROFILES_DIR=; RESOLVER=; HUB_ROLE=1; HUB_DNS=
   # a reverse proxy kit of v0.2.0 ran the proxy as a node of its own; it is
   # moved by hand, not set up over (docs/REVERSE-PROXY.md)
   if [ -e reverse-proxy.yaml ] && [ ! -e docker-compose.reverse-proxy.yml ]; then
@@ -242,6 +268,12 @@ main() {
   elif [ "$KIND" = 3 ] && [ -e node.yaml ]; then
     say "A node is set up in $DIR already: the reverse proxy joins it (as with 4)."
     ADD_TO_NODE=1
+  fi
+  # aio-full over an aio-basic would keep its hub.yaml, mux.yaml and
+  # control.yaml and put the hub into a network of its own: every tunnel
+  # cut, and nginx without TCP 443. The move is by hand (docs/DEPLOY.md)
+  if [ -n "$FULL" ] && [ -e docker-compose.yml ] && [ ! -e docker-compose.full.yml ]; then
+    die "$DIR holds an aio-basic setup; setup.sh does not move it to aio-full (docs/DEPLOY.md, aio-full). Choose another directory, or 1 to run aio-basic again"
   fi
   if [ -n "$ADD_TO_NODE" ]; then
     confirm "The reverse proxy joins the node in $DIR: its node.yaml and .env get one line each, the node restarts. Continue?" y || exit 0
@@ -261,20 +293,98 @@ main() {
     setup_proxy
   else setup_node; fi
 
-  # ---- how this server gets new versions ----
+  updates_question
+  install_updates boundgate-update 0
+  set_owners
+
+  if [ -n "$FULL" ]; then
+    # the reverse proxy: kind 3 in a directory of its own, so that its
+    # node's kit, state and updates are those of any reverse proxy
+    MAIN_DIR=$DIR; DIR=$DIR/proxy
+    say ""
+    say "== the reverse proxy and its node, in $DIR"
+    mkdir -p "$DIR" || die "cannot create $DIR"
+    cd "$DIR"
+    KIND=3; ADD_TO_NODE=
+    identity_question
+    if [ -e node.yaml ]; then ADD_TO_NODE=1; else setup_node; fi
+    setup_proxy
+    install_updates boundgate-update-proxy 30
+    set_owners
+    KIND=1; DIR=$MAIN_DIR
+    cd "$DIR"
+  fi
+
+  say ""
+  if confirm "Start it now?" y; then
+    start_kit "$DIR"
+    # the mux has left TCP 443 to nginx by now (mux.yaml: no_tcp)
+    [ -z "$FULL" ] || start_kit "$DIR/proxy"
+    STARTED=1
+  else STARTED=; fi
+  next_steps
+}
+
+# full_preflight: what aio-full needs beyond aio-basic
+full_preflight() {
+  # docker-compose.full.yml takes the hub out of the host's network with !reset
+  v=$(docker compose version --short 2>/dev/null | sed 's/^v//') || v=
+  case "$v" in
+    [0-9]*.[0-9]*)
+      maj=${v%%.*}; rest=${v#*.}; min=${rest%%.*}
+      case "$maj$min" in *[!0-9]*) ;; *)
+        if [ "$maj" -lt 2 ] || { [ "$maj" = 2 ] && [ "$min" -lt 24 ]; }; then
+          die "aio-full needs Docker Compose 2.24 or later; this is $v"
+        fi ;;
+      esac ;;
+  esac
+  # the hub's network; one Docker made for it before is no conflict
+  if command -v ip >/dev/null 2>&1 && ip -4 route show 2>/dev/null | overlaps_hub_net && ! docker network inspect boundgate-hub >/dev/null 2>&1; then
+    die "172.31.254.0/29, the hub's network in aio-full, is taken on this host (ip -4 route). Free it, or set up aio-basic and change the addresses by hand (deploy/prod/all-in-one/docker-compose.full.yml names the four files)"
+  fi
+}
+
+# overlaps_hub_net: whether a route of `ip -4 route show` (stdin) shares an
+# address with 172.31.254.0/29: one inside it, and one around it
+# (172.31.240.0/20, a cloud's private network) alike
+overlaps_hub_net() {
+  awk 'function ip(a,  p) { split(a, p, "."); return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4] }
+    BEGIN { hub = ip("172.31.254.0"); found = 1 }
+    $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ {
+      n = split($1, f, "/"); bits = (n == 2) ? f[2] + 0 : 32; if (bits > 29) bits = 29
+      size = 2 ^ (32 - bits)
+      if (int(ip(f[1]) / size) == int(hub / size)) found = 0
+    }
+    END { exit found }'
+}
+
+# start_kit DIR: the containers of one kit
+start_kit() {
+  (cd "$1" && { [ "$UPD" = 1 ] || docker compose pull; } && docker compose up -d) || die "the containers in $1 did not start (the message is above)"
+}
+
+# ---- how this server gets new versions ----
+updates_question() {
   say ""
   say "Updates:"
   say "  1  signed releases: update.sh checks the release signature on this server and pins the image"
-  say "     by its digest; a nightly cron job, or you, run it (recommended)"
-  say "  2  the image tag 'latest': docker compose pull, Dockhand, Watchtower. Simple; this server then"
+  say "     by its digest when it runs: by hand, or nightly by cron (asked next) (recommended)"
+  say "  2  the image tag of the channel ('$TAG'): docker compose pull, Dockhand, Watchtower. Simple; this server then"
   say "     runs whatever the tag points at: it trusts the registry and whoever can push to it, and"
   say "     checks no signature (docs/SECURITY.md R99). Only if you have a reason"
   ask UPD "How should this server be updated?" 1 '^[12]$' "1 or 2"
   if [ "$UPD" = 1 ]; then
     for t in jq ssh-keygen; do command -v $t >/dev/null 2>&1 || die "update.sh needs $t (packages jq and openssh-client): install it and run this again, or choose 2"; done
   fi
+}
+
+# install_updates CRON MINUTES: update.sh, its settings and the image of the
+# kit in this directory; the nightly job as /etc/cron.d/CRON, MINUTES after
+# the others (two kits on one server do not pull at the same minute)
+install_updates() {
   kit update.sh; write_new update.sh < "$GOT"; chmod +x update.sh
-  # the release these files came from: update.sh starts no older than that
+  # the channel, and the release these files came from: update.sh starts no older than that
+  grep -qs '^BOUNDGATE_CHANNEL=' update.env || echo "BOUNDGATE_CHANNEL=$CHANNEL" >> update.env
   if printf '%s' "$REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' && ! grep -qs '^BOUNDGATE_MIN_RELEASE=' update.env; then
     echo "BOUNDGATE_MIN_RELEASE=$REF" >> update.env
   fi
@@ -282,22 +392,32 @@ main() {
   touch .env; chmod 600 .env
   if [ "$UPD" = 2 ]; then
     IMG=$PUBLIC_IMAGE
-    grep -q '^BOUNDGATE_IMAGE=' .env || echo "BOUNDGATE_IMAGE=$IMG:latest" >> .env
+    grep -q '^BOUNDGATE_IMAGE=' .env || echo "BOUNDGATE_IMAGE=$IMG:$TAG" >> .env
+    # so have the control plane and the mux, where the kit's compose file runs
+    # them from it (#22; an all-in-one kit of an older release does not)
+    if [ "$KIND" = 1 ] && grep -qF '${BOUNDGATE_CONTROL_IMAGE' docker-compose.yml; then
+      grep -q '^BOUNDGATE_CONTROL_IMAGE=' .env || echo "BOUNDGATE_CONTROL_IMAGE=$IMG-control:$TAG" >> .env
+    fi
     # the reverse proxy module has an image of its own
-    [ "$KIND" != 3 ] || grep -q '^BOUNDGATE_PROXY_IMAGE=' .env || echo "BOUNDGATE_PROXY_IMAGE=$IMG-reverse-proxy:latest" >> .env
+    [ "$KIND" != 3 ] || grep -q '^BOUNDGATE_PROXY_IMAGE=' .env || echo "BOUNDGATE_PROXY_IMAGE=$IMG-reverse-proxy:$TAG" >> .env
   else
-    say "== checking the latest release and pulling its image"
+    say "== checking channel $CHANNEL's release and pulling its image"
     ./update.sh pin || die "update.sh could not verify or pull the release (its message is above); nothing was started"
-    if [ -d /etc/cron.d ] && [ -w /etc/cron.d ] && [ ! -e /etc/cron.d/boundgate-update ] && confirm "Install a nightly update check (/etc/cron.d/boundgate-update)?" y; then
-      printf '# BoundGate: signed updates (%s/update.sh). Output is mailed by cron only when something was updated or failed.\n%d 3 * * * root cd %s && ./update.sh -q\n' "$DIR" "$(( $(date +%s) % 60 ))" "$DIR" > /etc/cron.d/boundgate-update
-      say "   wrote   /etc/cron.d/boundgate-update"
+    cron=/etc/cron.d/$1
+    if [ -d /etc/cron.d ] && [ -w /etc/cron.d ] && [ ! -e "$cron" ] && confirm "Install a nightly update check ($cron)?" y; then
+      [ -n "${CRON_MINUTE:-}" ] || CRON_MINUTE=$(( $(date +%s) % 60 ))
+      printf '# BoundGate: signed updates (%s/update.sh). Output is mailed by cron only when something was updated or failed.\n%d 3 * * * root cd %s && ./update.sh -q\n' "$DIR" "$(( (CRON_MINUTE + $2) % 60 ))" "$DIR" > "$cron"
+      say "   wrote   $cron"
     fi
   fi
+}
 
-  # the containers do not run with root's privileges over files (docker-compose.yml):
-  # their directories must belong to the user each one runs as
-  HAVE_SECRET=; [ ! -s state/control/oidc.secret ] || HAVE_SECRET=1
+# set_owners: the containers do not run with root's privileges over files
+# (docker-compose.yml): their directories must belong to the user each one
+# runs as
+set_owners() {
   if [ "$KIND" = 1 ]; then
+    HAVE_SECRET=; [ ! -s state/control/oidc.secret ] || HAVE_SECRET=1
     system_users "$CONTROL_UID" "$WORKER_UID"
     own "$CONTROL_UID" state/control state/certs logs/control
     own 0 state/hub logs/hub
@@ -308,14 +428,6 @@ main() {
     # (docs/REVERSE-PROXY.md); its state and logs it takes over at start
     [ "$KIND" != 3 ] || own "$MODULE_UID" secrets proxy-state proxy-logs
   fi
-
-  say ""
-  if confirm "Start it now?" y; then
-    [ "$UPD" = 1 ] || docker compose pull
-    docker compose up -d
-    STARTED=1
-  else STARTED=; fi
-  next_steps
 }
 
 setup_control() {
@@ -323,6 +435,7 @@ setup_control() {
   say "The control plane needs a DNS name that points at this server; admins open it in the browser,"
   say "and it gets a Let's Encrypt certificate through port 443."
   ask NAME "DNS name of this server" "" "$HOSTNAME_RE" "a name like bg.example.com"
+  NAME=$(lower "$NAME")
   ask EMAIL "E-mail address for certificate expiry warnings from Let's Encrypt (empty: none)" "" '^([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+)?$' "an e-mail address, or nothing"
   say ""
   say "Users and admins sign in through your OIDC provider (Authentik: docs/OIDC.md). Create an"
@@ -332,30 +445,162 @@ setup_control() {
   secret OIDC_SECRET "OIDC client secret (not shown; empty: put it into $DIR/state/control/oidc.secret later)"
   ask GROUP "OIDC group whose members are administrators" admins '^[A-Za-z0-9][A-Za-z0-9 ._-]*$' "letters, digits, space . _ -"
   ask HUB "Name of the hub on this server" hub1 "$NAME_RE" "letters, digits, . _ -"
+  say ""
+  say "  1  hub: clients connect to this server and reach what the nodes behind it offer"
+  say "  2  hub and exit node: clients can also send all their traffic out through this server"
+  ask HUB_ROLE "What should the hub be?" 1 '^[12]$' "1 or 2"
+  HUB_DNS=
+  if [ "$HUB_ROLE" = 2 ]; then
+    # an iPhone with the default route in the tunnel takes its resolvers
+    # from the tunnel only (docs/IOS.md); the hub forwards them like any
+    # other traffic out of its exit
+    say ""
+    say "DNS resolvers the hub offers its clients. The apps (iOS, Android) resolve through them, and so"
+    say "does every Linux node with resolver: hub (setup.sh's default for a node) while its overlay is up."
+    say "The ones this server uses are the default, if it has any the hub can forward to."
+    while :; do
+      ask HUB_DNS "Resolvers, separated by commas (none: no resolvers)" "$(host_resolvers)" "$DNS_RE" "IPv4 addresses like 185.12.64.1, 185.12.64.2, or none"
+      [ "$HUB_DNS" = none ] && { HUB_DNS=; break; }
+      HUB_DNS=$(printf '%s' "$HUB_DNS" | tr ',' ' ' | awk '{$1=$1; gsub(/ /, ", "); print}')
+      # a resolver on the hub's own host is not one the hub forwards to
+      printf '%s\n' "$HUB_DNS" | tr -d ' ' | tr ',' '\n' | grep -Eq '^(127|0)\.' || break
+      say "   not a loopback address or 0.x: the clients' queries go out of the hub's exit"
+    done
+  fi
 
   say ""
-  kit all-in-one/docker-compose.yml; tpm_device < "$GOT" | write_new docker-compose.yml
+  # everything is downloaded and edited first, and written only when the
+  # edits took: the examples are the release's, this script may be newer
+  # or older than they are
+  kit all-in-one/docker-compose.yml; tpm_device < "$GOT" > "$TMPD/compose.yml"
+  [ -z "$FULL" ] || { kit all-in-one/docker-compose.full.yml; cp "$GOT" "$TMPD/compose.full.yml"; }
   kit all-in-one/control.yaml.example; sed -e "s/bg\.example\.com/$NAME/g" -e "s|^  email: \"\".*|  email: \"$EMAIL\"|" \
-    -e "s|^  issuer: .*|  issuer: $ISSUER|" -e "s|^  client_id: .*|  client_id: $CLIENT|" -e "s|^  group: admins.*|  group: \"$GROUP\"|" "$GOT" | write_new control.yaml
-  kit all-in-one/hub.yaml.example; sed -e "s/bg\.example\.com/$NAME/g" -e "s|^name: hub1.*|name: $HUB|" -e "s|^key_kind: softkey.*|key_kind: $TPM|" "$GOT" | write_new hub.yaml
-  kit all-in-one/mux.yaml.example; sed -e "s/bg\.example\.com/$NAME/g" "$GOT" | write_new mux.yaml
+    -e "s|^  issuer: .*|  issuer: $ISSUER|" -e "s|^  client_id: .*|  client_id: $CLIENT|" -e "s|^  group: admins.*|  group: \"$GROUP\"|" "$GOT" | full_control > "$TMPD/control.yaml"
+  kit all-in-one/hub.yaml.example; sed -e "s/bg\.example\.com/$NAME/g" -e "s|^name: hub1.*|name: $HUB|" -e "s|^key_kind: softkey.*|key_kind: $TPM|" "$GOT" | full_hub | hub_exit | daemon_channel > "$TMPD/hub.yaml"
+  kit all-in-one/mux.yaml.example; sed -e "s/bg\.example\.com/$NAME/g" "$GOT" | full_mux > "$TMPD/mux.yaml"
+  [ -z "$FULL" ] || full_check "$TMPD"
+  [ "$HUB_ROLE" != 2 ] || exit_check "$TMPD"
+  grep -qx "update: {channel: $CHANNEL} .*" "$TMPD/hub.yaml" && [ "$(grep -c '^update:' "$TMPD/hub.yaml")" = 1 ] \
+    || die "the examples of $REF have an update block of their own (hub.yaml); nothing was written"
+  write_new docker-compose.yml < "$TMPD/compose.yml"
+  write_new control.yaml < "$TMPD/control.yaml"
+  write_new hub.yaml < "$TMPD/hub.yaml"
+  # a hub.yaml kept from before has the roles it had
+  if [ "$HUB_ROLE" = 2 ] && ! grep -q '^roles: \[[^]#]*exit-node' hub.yaml; then
+    say "   note: the kept hub.yaml asks for no exit-node: add role and prefix by hand (docs/DEPLOY.md, The hub)"
+    HUB_ROLE=1
+  fi
+  write_new mux.yaml < "$TMPD/mux.yaml"
   (umask 077; mkdir -p state/control state/hub state/certs); mkdir -p logs/control logs/hub
   if [ -n "$OIDC_SECRET" ]; then (umask 077; printf '%s\n' "$OIDC_SECRET" | write_new state/control/oidc.secret); fi
   OIDC_SECRET=
   # port 443 is shared by control plane and hub through the mux (other layouts: docs/DEPLOY.md)
   touch .env; grep -q '^COMPOSE_PROFILES=' .env || echo 'COMPOSE_PROFILES=mux' >> .env
+  if [ -n "$FULL" ]; then
+    # the hub in a network of its own (the file says why)
+    write_new docker-compose.full.yml < "$TMPD/compose.full.yml"
+    if ! grep -q '^COMPOSE_FILE=' .env; then
+      echo "COMPOSE_FILE=docker-compose.yml:docker-compose.full.yml" >> .env
+      say "   added   COMPOSE_FILE to .env"
+    fi
+  fi
+}
+
+# daemon_channel: the channel for the daemon's own update check, which
+# otherwise asks beta whatever update.env says (comment 1127 to #44)
+daemon_channel() {
+  cat
+  printf '%s\n' "update: {channel: $CHANNEL}       # the daemon's own update check follows this channel (update.env: BOUNDGATE_CHANNEL)"
+}
+
+# hub_exit: the hub asks for the role exit-node and the default route, and
+# offers HUB_DNS (setup_control); unchanged for a hub alone
+hub_exit() {
+  if [ "$HUB_ROLE" != 2 ]; then cat; return; fi
+  awk -v dns="$HUB_DNS" '
+    skip { skip = 0; if ($0 ~ /^#   - \{prefix:/) next }
+    /^roles: \[hub\]/ { print "roles: [hub, exit-node]            # requested; granted at approval. exit-node: clients may send all their traffic out through this server"; next }
+    /^# prefixes:$/ { print "prefixes:"; print "  - {prefix: 0.0.0.0/0, mode: snat}  # the exit: what clients send out leaves with this server'"'"'s address"; skip = 1; next }
+    /^# dns: \[/ && dns != "" { print "dns: [" dns "]"; next }
+    { print }'
+}
+# exit_check DIR: the exit edits are in DIR/hub.yaml, or nothing is written
+# (a hub signed without the role would have to be signed again)
+exit_check() {
+  grep -q '^roles: \[hub, exit-node\] ' "$1/hub.yaml" && grep -q '^  - {prefix: 0.0.0.0/0, mode: snat} ' "$1/hub.yaml" \
+    && { [ -z "$HUB_DNS" ] || grep -qxF "dns: [$HUB_DNS]" "$1/hub.yaml"; } \
+    || die "the examples of $REF do not take the exit node edits (hub.yaml); nothing was written. Choose 1 and add the role by hand (docs/DEPLOY.md)"
+}
+# host_resolvers: the IPv4 resolvers this server uses, comma-separated:
+# systemd-resolved's when /etc/resolv.conf names its stub only (a DNS over
+# TLS server without its #name), not loopback, nor 100.64.0.0/10, where
+# another VPN's resolver lives (Tailscale's 100.100.100.100)
+# (BOUNDGATE_RESOLV_CONF: the stand-in of setup_test.sh)
+host_resolvers() {
+  { if command -v resolvectl >/dev/null 2>&1; then resolvectl dns 2>/dev/null | sed 's/^[^:]*://'; fi
+    sed -n 's/^nameserver[[:space:]]*//p' "${BOUNDGATE_RESOLV_CONF:-/etc/resolv.conf}" 2>/dev/null; } \
+    | tr ' \t' '\n\n' | sed 's/#.*//' | grep -E "^$IP4_RE\$" | grep -Ev '^(127|0)\.|^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.' \
+    | awk '!seen[$0]++' | head -3 | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }'
+}
+
+# aio-full: the hub listens in its own network at 172.31.254.2 and trusts its
+# gateway, where the mux and nginx arrive from (docker-compose.full.yml)
+full_hub() {
+  if [ -z "$FULL" ]; then cat; return; fi
+  # the control plane on the host, at the gateway: an answer to the public
+  # address would come back from the gateway (the mux answers from any
+  # address), and behind a NAT the public address is not the host's
+  sed -e 's|^listen: "127.0.0.1:8444" .*|listen: ":8444"                  # in its own network (docker-compose.full.yml), behind the mux (UDP) and nginx (TCP)|' \
+    -e 's|^  trusted: \[127.0.0.1\]|  trusted: [172.31.254.1]          # its network'"'"'s gateway: the mux and nginx on the host arrive from it|' \
+    -e 's|^  addr: [^ ]*:443$|  addr: 172.31.254.1:443          # the host from the hub'"'"'s network: mux (UDP), nginx (TCP); the name checked is server_name|'
+}
+# full_check DIR: the aio-full edits are all in the files DIR holds, or
+# nothing is written. A missing one would leave the mux on TCP 443 (nginx
+# cannot start) or the hub where the mux does not reach it
+full_check() {
+  bad=
+  grep -q '^listen: ":8444"' "$1/hub.yaml" && grep -q '^  trusted: \[172.31.254.1\]' "$1/hub.yaml" && grep -q '^  addr: 172.31.254.1:443 ' "$1/hub.yaml" || bad="$bad hub.yaml"
+  grep -q '^no_tcp: true' "$1/mux.yaml" && [ "$(grep -c '^    [ut][dc]p: 172.31.254.2:8444' "$1/mux.yaml")" = 2 ] && ! grep -q '127\.0\.0\.1:8444' "$1/mux.yaml" || bad="$bad mux.yaml"
+  sed -n '/^proxy:$/,$p' "$1/control.yaml" | grep -q '^  enabled: true$' || bad="$bad control.yaml"
+  [ -z "$bad" ] || die "the examples of $REF do not take the aio-full edits ($bad); nothing was written. Use a release that has aio-full (BOUNDGATE_REF), or aio-basic"
+}
+# aio-full: the mux serves UDP only (nginx owns TCP 443) and finds the hub at
+# its own address; the control plane stays on loopback
+full_mux() {
+  if [ -z "$FULL" ]; then cat; return; fi
+  printf '# aio-full: UDP 443 only; nginx of the reverse proxy (proxy/) owns TCP 443 and\n# passes these names through. The hub is in its own network (docker-compose.full.yml).\n'
+  sed -e 's|127\.0\.0\.1:8444|172.31.254.2:8444|g' \
+    -e 's|^# no_tcp: true$|no_tcp: true                         # aio-full: TCP 443 is nginx'"'"'s, which passes these names through (proxy/reverse-proxy.yaml)|'
+}
+# aio-full: the control plane serves the reverse proxy's admin pages and the
+# role reverse-proxy
+full_control() {
+  if [ -z "$FULL" ]; then cat; return; fi
+  sed -e 's|^# proxy:$|proxy:|' -e 's|^#   enabled: true$|  enabled: true|' -e 's|^#   crs_updates: |  crs_updates: |'
 }
 
 setup_node() {
   say ""
-  ask NODE "Name of this node, as admins will see it" "$(hostname 2>/dev/null | cut -d. -f1)" "$NAME_RE" "letters, digits, . _ -"
-  ask NAME "DNS name of the control plane" "" "$HOSTNAME_RE" "a name like bg.example.com"
-  say ""
-  say "  1  subnet router: a network behind this machine becomes reachable through the overlay"
-  say "  2  exit node: clients can send all their traffic out through this machine"
-  say "  3  hub: clients connect to this machine (it needs UDP and TCP 443 of a public address)"
-  say "  4  workload endpoint: this machine only needs to be reachable itself"
-  ask ROLE "What is this node?" 1 '^[1-4]$' "1 to 4"
+  if [ -n "$FULL" ]; then
+    # aio-full: the reverse proxy's node, an endpoint of the control plane
+    # set up above
+    ask NODE "Name of the reverse proxy's node, as admins will see it" "$(hostname 2>/dev/null | cut -d. -f1)-proxy" "$NAME_RE" "letters, digits, . _ -"
+    ROLE=4
+    # control plane and hub on this very host, not through its public
+    # address (behind a NAT that is not the host's); the names checked are
+    # server_name and the hub's pinned identity
+    CONTROL_ADDR=127.0.0.1:443
+  else
+    ask NODE "Name of this node, as admins will see it" "$(hostname 2>/dev/null | cut -d. -f1)" "$NAME_RE" "letters, digits, . _ -"
+    ask NAME "DNS name of the control plane" "" "$HOSTNAME_RE" "a name like bg.example.com"
+    NAME=$(lower "$NAME")
+    say ""
+    say "  1  subnet router: a network behind this machine becomes reachable through the overlay"
+    say "  2  exit node: clients can send all their traffic out through this machine"
+    say "  3  hub: clients connect to this machine (it needs UDP and TCP 443 of a public address)"
+    say "  4  workload endpoint: this machine only needs to be reachable itself"
+    ask ROLE "What is this node?" 1 '^[1-4]$' "1 to 4"
+  fi
   EXTRA=
   case "$ROLE" in
     1) ask PREFIX "Network to make reachable (CIDR)" "" "$CIDR_RE" "like 192.168.10.0/24"
@@ -374,16 +619,29 @@ listen: \":443\"
 public_addr: \"$PUBLIC:443\"" ;;
     4) EXTRA="roles: [endpoint]" ;;
   esac
+  [ -z "$FULL" ] || EXTRA="$EXTRA
+hub_addrs: {$HUB: \"127.0.0.1:443\"}   # the hub of this host, through the mux and nginx here"
   # Which of the networks the hubs advertise this machine routes. A server
   # that takes an exit node's 0.0.0.0/0 loses its own internet, its other
   # VPNs and everything outside the overlay, and a subnet router must not
   # take a route for the network it announces itself (docs/PROFILES.md).
+  # 1 takes only the LANs a hub advertises, never the private part of an
+  # exit node's 0.0.0.0/0, so Docker on this host keeps its address pools;
+  # with an exit node, private addresses no hub advertises stay local on 1
+  # and 3 alike (#53).
   say ""
-  say "  1  only the private networks the overlay offers; this machine keeps its own internet"
-  say "  2  everything the hubs advertise, an exit node's default route included"
-  say "  3  only the internet through an exit node, none of the LANs"
-  say "  4  only the networks you name"
-  ask ROUTING "What should this machine route through the overlay?" 1 '^[1-4]$' "1 to 4"
+  if [ -n "$FULL" ]; then
+    # the control plane's own host gives its default route to no exit node
+    say "  1  only the LANs the hubs advertise (private ranges, nothing of an exit node); this machine keeps its own internet"
+    say "  4  only the networks you name"
+    ask ROUTING "What should the reverse proxy reach through the overlay?" 1 '^[14]$' "1 or 4"
+  else
+    say "  1  only the LANs the hubs advertise (private ranges, nothing of an exit node); this machine keeps its own internet"
+    say "  2  everything the hubs advertise, an exit node's default route included"
+    say "  3  only the internet through an exit node, no LAN and no private range"
+    say "  4  only the networks you name"
+    ask ROUTING "What should this machine route through the overlay?" 1 '^[1-4]$' "1 to 4"
+  fi
   PROFILE=lan-only; PROFILES_DIR=
   case "$ROUTING" in
     2) PROFILE=full
@@ -410,15 +668,22 @@ public_addr: \"$PUBLIC:443\"" ;;
   # stands for when it sees the query, so a node that asks its own network's
   # resolver cannot be matched by name at all (docs/ACL.md). The node
   # redirects the host's DNS queries with nftables; nothing to mount.
-  say ""
-  say "  1  through the resolvers the hub offers, while the overlay is up (this host's and its containers' queries)"
-  say "  2  keep this machine's own resolver"
-  ask RES "Where should this machine resolve names?" 1 '^[12]$' "1 or 2"
+  if [ -n "$FULL" ]; then
+    # aio-full: the sites must not depend on the overlay. nginx resolves
+    # their upstreams with this host's resolver, and so do the control
+    # plane and the hub; the redirect would send all of it into the tunnel
+    RES=2
+  else
+    say ""
+    say "  1  through the resolvers the hub offers, while the overlay is up (this host's and its containers' queries)"
+    say "  2  keep this machine's own resolver"
+    ask RES "Where should this machine resolve names?" 1 '^[12]$' "1 or 2"
+  fi
   case "$RES" in
     1) RESOLVER=hub ;;
     2) RESOLVER=system
-       say "   note: a dynamic access list cannot match this node by name then, and plain HTTP"
-       say "   reaches the hub as a bare address (docs/ACL.md)" ;;
+       [ -n "$FULL" ] || say "   note: a dynamic access list cannot match this node by name then, and plain HTTP"
+       [ -n "$FULL" ] || say "   reaches the hub as a bare address (docs/ACL.md)" ;;
   esac
 
   say ""
@@ -429,12 +694,13 @@ name: $NODE
 state_dir: /var/lib/boundgate
 key_kind: $TPM
 control:
-  addr: $NAME:443
+  addr: ${CONTROL_ADDR:-$NAME:443}
   server_name: nodes.$NAME
 privsep:                           # the node runs as this user; the key and the host's network stay with a root parent
   user: "65531"                    # (docs/PRIVSEP.md)
 # requested here, granted by the admin at approval
 $EXTRA
+update: {channel: $CHANNEL}        # the daemon's own update check follows this channel (update.env: BOUNDGATE_CHANNEL)
 auto_up: true
 profile: $PROFILE                  # which of the advertised networks this machine routes: docs/PROFILES.md${PROFILES_DIR:+
 profiles_dir: $PROFILES_DIR        # mounted read-only in docker-compose.yml}
@@ -453,7 +719,7 @@ EOF
 setup_proxy() {
   say ""
   [ -n "${NAME:-}" ] || NAME=$(sed -n 's/^  server_name: nodes\.//p' node.yaml | head -1)
-  ask EMAIL "E-mail address for the Let's Encrypt account (empty: no certificates from ACME)" "" '^([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+)?$' "an e-mail address, or nothing"
+  ask EMAIL "E-mail address for the Let's Encrypt account (empty: no certificates from ACME)" "${EMAIL:-}" '^([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+)?$' "an e-mail address, or nothing"
   say "The proxy obtains certificates with Cloudflare DNS-01 (a token with Zone:DNS:Edit for the zones) and"
   say "gates by country with MaxMind's GeoLite2 (a license key). Both go into $DIR/secrets, one line each, 0600, owner $MODULE_UID."
   kit reverse-proxy/docker-compose.reverse-proxy.yml; write_new docker-compose.reverse-proxy.yml < "$GOT"
@@ -477,6 +743,19 @@ setup_proxy() {
     cloudflare_token_file: /etc/boundgate/secrets/cloudflare.token"
   [ -n "$EMAIL" ] || ACME_BLOCK="  acme:
     disabled: true                 # certificates come from the control plane (internal) only"
+  PASS_BLOCK=
+  [ -z "$FULL" ] || PASS_BLOCK="  # aio-full: this host's control plane and hub behind port 443. From nginx's first
+  # start on, before this proxy is enrolled, and in every revision; the admin UI
+  # neither changes nor removes it (docs/DEPLOY.md, aio-full). countries: [DE, AT]
+  # gates the names by country (only with the GeoLite2 key in secrets/maxmind.key;
+  # without it only private addresses would pass)
+  passthroughs:
+    - name: boundgate
+      port: 443
+      control: 127.0.0.1:8443      # control.yaml's listen
+      hub: 172.31.254.2:8444       # the hub in its own network (../docker-compose.full.yml)
+      node_name: nodes.$NAME
+      admin_name: $NAME"
   write_new reverse-proxy.yaml <<YAML
 # The reverse proxy module beside the node of this directory (docs/REVERSE-PROXY.md).
 # Everything about the overlay is node.yaml's.
@@ -491,6 +770,7 @@ proxy:
 $ACME_BLOCK
   geoip:
     maxmind_license_key_file: /etc/boundgate/secrets/maxmind.key
+$PASS_BLOCK
 YAML
   (umask 077; mkdir -p secrets proxy-state); mkdir -p proxy-logs modules
 }
@@ -498,18 +778,38 @@ YAML
 next_steps() {
   say ""
   say "Done. What is left:"
-  [ -n "$STARTED" ] || say "  * start it:  cd $DIR && docker compose up -d"
+  [ -n "$STARTED" ] || say "  * start it:  cd $DIR && docker compose up -d${FULL:+, then cd $DIR/proxy && docker compose up -d}"
   if [ "$KIND" = 1 ]; then
     say "  * DNS: $NAME must point at this server. Firewall: TCP 443 and UDP 443 open."
     say "  * identity provider: redirect URL https://$NAME/api/v1/oidc/callback; administrators in the group \"$GROUP\""
     [ -n "$HAVE_SECRET" ] || say "  * the OIDC client secret: one line in $DIR/state/control/oidc.secret (chmod 600, owner $CONTROL_UID), then docker compose restart control"
+    # read on the host: the control image has no cat, nor any other program (#22)
     say "  * open https://$NAME, sign in, and register the first admin passkey with the token that"
-    say "    docker compose exec control cat /var/lib/boundgate/bootstrap.token   prints"
+    say "    sudo cat $DIR/state/control/bootstrap.token   prints (the file is the control plane's, user $CONTROL_UID)"
     say "  * Admins > Admin signing keys: add your signing key (a FIDO2 SSH key) and run the command the page shows;"
     say "    Settings > Overlay network: choose the pool before the first node. Then enroll the hub:"
     say "      cd $DIR && docker compose exec hub boundgatectl enroll"
-    say "    compare the fingerprint it prints with the admin UI, confirm and sign the hub there."
+    say "    compare the fingerprint it prints with the admin UI, confirm the hub there with its public address"
+    say "    $NAME:443 (what clients dial: without it they find no hub) and sign it."
+    if [ "$HUB_ROLE" = 2 ]; then
+      say "    The hub asks for exit-node with the prefix 0.0.0.0/0: grant the role and the prefix when you confirm it."
+      [ -z "$HUB_DNS" ] || say "    It offers its clients the resolvers $HUB_DNS (dns in hub.yaml, not part of the approval)."
+      say "    A client sends everything out through it with the profile full (docs/PROFILES.md)."
+    fi
     say "  * back up $DIR/state/control (database and the key every node pins)."
+    if [ -n "$FULL" ]; then
+      P=$DIR/proxy
+      say "  * the reverse proxy in $P: nginx owns TCP 443 and passes $NAME, nodes.$NAME and the hub"
+      say "    through (proxy/reverse-proxy.yaml, passthroughs); the mux serves UDP 443 only. Enroll its node:"
+      say "      cd $P && docker compose exec node boundgatectl enroll"
+      say "    and confirm it in the admin UI with its roles, reverse-proxy among them, and sign it."
+      say "  * secrets: $P/secrets/cloudflare.token and $P/secrets/maxmind.key, one line each (chmod 600, owner $MODULE_UID)"
+      say "  * sites: Reverse Proxy in the admin UI. They keep being served when control plane, hub or mux stop."
+      say "  * status:  cd $P && docker compose exec node boundgatectl status   logs: docker compose logs reverse-proxy"
+      say "  * firewall: TCP 80 as well; back up $P/state and $P/proxy-state too."
+      if [ "$UPD" = 1 ]; then say "  * updates: cd $P && ./update.sh   (the reverse proxy is a kit of its own)"
+      else say "  * updates: cd $P && docker compose pull && docker compose up -d"; fi
+    fi
   elif [ "$KIND" = 3 ]; then
     if [ -z "$ADD_TO_NODE" ]; then
       say "  * enroll the node:  cd $DIR && docker compose exec node boundgatectl enroll"

@@ -1,5 +1,5 @@
 <#
-  Installs or updates BoundGate on Windows from the latest release, in one line
+  Installs or updates BoundGate on Windows from the release its channel points to, in one line
   (PowerShell as administrator):
 
     irm https://raw.githubusercontent.com/swiftbird07/BoundGate-VPN/main/deploy/windows/setup.ps1 | iex
@@ -10,7 +10,7 @@
     notepad setup.ps1; powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
   The Windows counterpart of deploy/prod/setup.sh, for a device rather than a
-  server: it finds the latest release on GitHub, checks its manifest.json
+  server: it reads the channel's signed pointer on GitHub (beta, or stable), checks its manifest.json
   against the release keys (ssh-keygen -Y verify, as update.sh does), checks the
   zip for this machine against the manifest (size and SHA-256), downloads
   wintun-0.14.1.zip from www.wintun.net if Wintun is not installed yet (whose
@@ -19,7 +19,11 @@
 
   Settings, as environment variables (iex takes no parameters):
     BOUNDGATE_CONTROL   control plane address, passed to install.ps1 -Control
-    BOUNDGATE_REF       a release tag instead of the latest one
+    BOUNDGATE_CHANNEL   beta (default) or stable; remembered in channel.txt next to
+                        the programs, so a later run without it stays on that channel
+    BOUNDGATE_AUTO_UP   1: the tunnel comes up whenever the service starts, at boot
+                        before anyone signs in (install.ps1 -AutoUp; a counter PC)
+    BOUNDGATE_REF       a release tag instead of the channel's
     BOUNDGATE_REPO      owner/name on GitHub (default swiftbird07/BoundGate-VPN)
 
   Trust: the release keys come from the same place as this script (GitHub, at
@@ -55,30 +59,20 @@ if (-not $sshKeygen) {
         'Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0')
 }
 
-# --- which release
+# --- which release: the one the channel points to (beta, or stable: BOUNDGATE_CHANNEL,
+# else the channel this machine was set up with), unless BOUNDGATE_REF names one. The
+# pointer's signature is checked below, with the release keys of the release it names.
 $vpat = '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-$tag = $env:BOUNDGATE_REF
-if (-not $tag) {
-    try { $tag = (Invoke-RestMethod -UseBasicParsing -TimeoutSec 60 "https://api.github.com/repos/$repo/releases/latest").tag_name }
-    catch { Stop-Setup "cannot read the latest release of $repo ($($_.Exception.Message))" }
-}
-if ($tag -notmatch $vpat) { Stop-Setup "the release is not a version: $tag" }
-# --- never backwards: this script notes what it installed, and refuses a release older
-# than that, so that a "latest" that was turned back (or a BOUNDGATE_REF somebody typed
-# in) cannot put a release with a known fault back on the machine. BOUNDGATE_DOWNGRADE=1
-# says it is meant.
+$channelFile = Join-Path $installDir 'channel.txt'
+$channel = $env:BOUNDGATE_CHANNEL
+if (-not $channel -and (Test-Path -LiteralPath $channelFile)) { $channel = (Get-Content -LiteralPath $channelFile -Raw).Trim() }
+# chosen (now or at an earlier setup): install.ps1 sets it for the service too;
+# otherwise the service keeps what node.yaml says (beta unless set by hand)
+$channelChosen = [bool]$channel
+if (-not $channel) { $channel = 'beta' }
+if ($channel -cnotin @('beta', 'stable')) { Stop-Setup "BOUNDGATE_CHANNEL must be beta or stable, got $channel" }
 function Get-Semver([string]$v) { [version]($v.Substring(1)) }
 $versionFile = Join-Path $installDir 'version.txt'
-if (Test-Path -LiteralPath $versionFile) {
-    $installed = (Get-Content -LiteralPath $versionFile -Raw).Trim()
-    if ($installed -match $vpat -and (Get-Semver $tag) -lt (Get-Semver $installed)) {
-        if ($env:BOUNDGATE_DOWNGRADE -ne '1') {
-            Stop-Setup "$installed is installed and $tag is older; set BOUNDGATE_DOWNGRADE=1 if you mean to go back"
-        }
-        Write-Warning "going back from $installed to $tag"
-    }
-}
-Write-Host "BoundGate setup ($tag, windows/$arch)"
 
 $work = Join-Path $env:TEMP ('boundgate-setup-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $work | Out-Null
@@ -89,6 +83,36 @@ try {
         catch { Stop-Setup "cannot download $Url ($($_.Exception.Message))" }
         $out
     }
+    $tag = $env:BOUNDGATE_REF
+    $pointer = $null
+    if (-not $tag) {
+        $cdl = "https://github.com/$repo/releases/download/channel-$channel"
+        $pointer = Get-File "$cdl/$channel.json" "$channel.json"
+        $pointerSig = Get-File "$cdl/$channel.json.sig" "$channel.json.sig"
+        $p = [IO.File]::ReadAllText($pointer) | ConvertFrom-Json
+        $tag = [string]$p.version
+    }
+    if ($tag -notmatch $vpat) { Stop-Setup "the release is not a version: $tag" }
+    # --- never backwards: this script notes what it installed, and refuses a release older
+    # than that, so that a channel that was turned back (or a BOUNDGATE_REF somebody typed
+    # in) cannot put a release with a known fault back on the machine. A switch from beta
+    # to stable waits until stable passes what is installed. BOUNDGATE_DOWNGRADE=1 says
+    # going back is meant.
+    if (Test-Path -LiteralPath $versionFile) {
+        $installed = (Get-Content -LiteralPath $versionFile -Raw).Trim()
+        if ($installed -match $vpat -and (Get-Semver $tag) -lt (Get-Semver $installed)) {
+            if ($env:BOUNDGATE_DOWNGRADE -ne '1') {
+                if ($pointer) {
+                    Write-Host "$installed is installed, channel $channel is on the older ${tag}: this machine stays on $installed until $channel passes it"
+                    return
+                }
+                Stop-Setup "$installed is installed and $tag is older; set BOUNDGATE_DOWNGRADE=1 if you mean to go back"
+            }
+            Write-Warning "going back from $installed to $tag"
+        }
+    }
+    if ($pointer) { Write-Host "BoundGate setup ($tag, channel $channel, windows/$arch)" } else { Write-Host "BoundGate setup ($tag, windows/$arch)" }
+
     $dl = "https://github.com/$repo/releases/download/$tag"
     $manifest = Get-File "$dl/manifest.json" 'manifest.json'
     $sig = Get-File "$dl/manifest.json.sig" 'manifest.json.sig'
@@ -103,14 +127,30 @@ try {
     [IO.File]::WriteAllText($allowedFile, (($allowed -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
     # the manifest goes in as bytes: a PowerShell pipe would re-encode it
     $q = { param($p) '"' + $p + '"' }
-    $verify = Start-Process -FilePath $sshKeygen.Path -NoNewWindow -Wait -PassThru `
-        -ArgumentList @('-Y', 'verify', '-f', (& $q $allowedFile), '-I', 'boundgate-release', '-n', 'boundgate-release', '-s', (& $q $sig)) `
-        -RedirectStandardInput $manifest -RedirectStandardOutput (Join-Path $work 'verify.out') -RedirectStandardError (Join-Path $work 'verify.err')
-    if ($verify.ExitCode -ne 0) {
+    # Test-Signed NAMESPACE FILE SIG: an SSHSIG by a release key over FILE's bytes
+    function Test-Signed([string]$Namespace, [string]$File, [string]$Sig) {
+        $v = Start-Process -FilePath $sshKeygen.Path -NoNewWindow -Wait -PassThru `
+            -ArgumentList @('-Y', 'verify', '-f', (& $q $allowedFile), '-I', 'boundgate-release', '-n', $Namespace, '-s', (& $q $Sig)) `
+            -RedirectStandardInput $File -RedirectStandardOutput (Join-Path $work 'verify.out') -RedirectStandardError (Join-Path $work 'verify.err')
+        $v.ExitCode -eq 0
+    }
+    if (-not (Test-Signed 'boundgate-release' $manifest $sig)) {
         Stop-Setup "the manifest of $tag is not signed by a release key: refusing ($((Get-Content -Raw (Join-Path $work 'verify.err')).Trim()))"
     }
     $m = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
     if ($m.type -ne 'boundgate-release' -or $m.version -cne $tag) { Stop-Setup "release $tag carries the signed manifest of $($m.version): refusing" }
+    # the channel's pointer: signed as a pointer (never a release's signature), of this
+    # channel, naming exactly this manifest
+    if ($pointer) {
+        if (-not (Test-Signed 'boundgate-channel' $pointer $pointerSig)) {
+            Stop-Setup "the pointer of channel $channel is not signed by a release key: refusing ($((Get-Content -Raw (Join-Path $work 'verify.err')).Trim()))"
+        }
+        $msum = (Get-FileHash -Algorithm SHA256 -LiteralPath $manifest).Hash.ToLowerInvariant()
+        if ($p.type -cne 'boundgate-channel' -or $p.channel -cne $channel -or $p.version -cne $tag -or $p.manifest_sha256 -cne $msum) {
+            Stop-Setup "the signed pointer of channel $channel does not name this release: refusing"
+        }
+        Write-Host "   channel $channel signed by a release key"
+    }
     $asset = @($m.assets | Where-Object { $_.kind -eq 'binaries' -and $_.os -eq 'windows' -and $_.arch -eq $arch })
     if ($asset.Count -ne 1) { Stop-Setup "release $tag has no Windows build for $arch" }
     $asset = $asset[0]
@@ -136,12 +176,23 @@ try {
         $installArgs.WintunZip = Get-File 'https://www.wintun.net/builds/wintun-0.14.1.zip' 'wintun-0.14.1.zip'
     }
     if ($env:BOUNDGATE_CONTROL) { $installArgs.Control = $env:BOUNDGATE_CONTROL }
+    # the service follows the same channel as channel.txt says (releases
+    # before channels have no pointer and know no -Channel)
+    if ($pointer -and $channelChosen) { $installArgs.Channel = $channel }
+    if ($env:BOUNDGATE_AUTO_UP -eq '1') {
+        # releases before it know no -AutoUp
+        if (-not (Get-Command -Name $install.FullName).Parameters.ContainsKey('AutoUp')) {
+            Stop-Setup "$tag cannot connect at startup by itself yet (no install.ps1 -AutoUp): install without BOUNDGATE_AUTO_UP, then add auto_up: true to $env:ProgramData\BoundGate\node.yaml"
+        }
+        $installArgs.AutoUp = $true
+    }
 
     # install.ps1 is a file; a machine's default policy runs none. This process only
     Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
     & $install.FullName @installArgs
-    # what is installed now, for the check above on the next run
+    # what is installed now, and from which channel, for the next run
     [IO.File]::WriteAllText($versionFile, $tag + "`n", (New-Object Text.UTF8Encoding($false)))
+    if ($pointer) { [IO.File]::WriteAllText($channelFile, $channel + "`n", (New-Object Text.UTF8Encoding($false))) }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
