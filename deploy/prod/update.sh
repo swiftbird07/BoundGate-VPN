@@ -61,7 +61,7 @@ set -eu
 # would start on its release, with whatever that release had to fix.
 # release.sh refuses to tag while the floor of the line it releases is older
 # than that line's last release.
-KIT_FLOOR=v0.3.0
+KIT_FLOOR=v0.4.0
 KIT_FLOOR_STABLE=v0.2.7
 ARGS0=$*   # for the restart as a new script: -q and an action, never anything with spaces
 QUIET=; [ "${1:-}" != "-q" ] || { QUIET=1; shift; }
@@ -249,6 +249,31 @@ kit
 # proxy module to a node on the latest release, whose BOUNDGATE_PROXY_IMAGE
 # is missing until then
 if [ -n "$UPTODATE" ] && [ "$ACTION" != pin ]; then say "up to date: $CUR (channel $CHANNEL)"; exit 0; fi
+
+# -- the network's switch (docs/FEATURES.md): a release that requires a
+# feature runs only where the admin key list pinned on this host switched it
+# on. The pins are the node's admin_trust.json and the control plane's
+# control_signer_set.json in the state directories; on a host with several
+# (all-in-one: control plane and hub) every one must list it. A host with
+# none, or only lists not signed yet, is being set up: its first list gets
+# the release's requires.
+if [ "$MODE" = binaries ]; then STATE_DIRS=${BOUNDGATE_STATE_DIRS:-/var/lib/boundgate}; else STATE_DIRS=${BOUNDGATE_STATE_DIRS:-"$COMPOSE_DIR/state $COMPOSE_DIR/state/*"}; fi
+REQUIRES=$(jq -r '(.requires // [])[]' "$M")
+if [ -n "$REQUIRES" ] && [ -n "$CUR" ]; then
+  LACKING=
+  for f in $REQUIRES; do
+    for d in $STATE_DIRS; do
+      for p in "$d/admin_trust.json" "$d/control_signer_set.json"; do
+        [ -f "$p" ] && [ "$(jq -r '.version // 0' "$p" 2>/dev/null || echo 0)" != 0 ] || continue
+        jq -e --arg f "$f" '(.required // []) | index($f) != null' "$p" >/dev/null 2>&1 || { case " $LACKING " in *" $f "*) ;; *) LACKING="$LACKING $f" ;; esac; }
+      done
+    done
+  done
+  if [ -n "$LACKING" ]; then
+    echo "staying on $CUR: $VERSION requires$(echo "$LACKING" | sed 's/ /, /g; s/^,//'), which this network has not switched on (the admin UI, Features)"
+    exit 0
+  fi
+fi
 if [ "$ACTION" = check ]; then echo "update available: ${CUR:-unknown} -> $VERSION"; exit 0; fi
 
 if [ "$MODE" = binaries ]; then
@@ -332,14 +357,23 @@ touch "$ENVFILE"; cp "$ENVFILE" "$ENVFILE.before-update"
   [ -z "$PROXY_IMAGE" ] || echo "BOUNDGATE_PROXY_IMAGE=$PROXY_IMAGE"; echo "BOUNDGATE_RELEASE=$VERSION"; } > "$ENVFILE"
 if [ "$ACTION" = pin ]; then rm -f "$ENVFILE.before-update"; echo "pinned $VERSION ($IMAGE${CONTROL_IMAGE:+, $CONTROL_IMAGE}${PROXY_IMAGE:+, $PROXY_IMAGE})"; exit 0; fi
 up() { (cd "$COMPOSE_DIR" && $DOCKER compose up -d --remove-orphans >/dev/null 2>&1); }
-healthy() { # every container of the project running, none restarting
+# a release that waits for a switch its network has not signed, or a control
+# plane that runs catch-up only, says so in a file in its state directory
+# (docs/FEATURES.md): running, but not serving
+gates() { for d in $STATE_DIRS; do for g in "$d/release-gate" "$d/control-release-gate"; do [ ! -f "$g" ] || echo "$g"; done; done; }
+healthy() { # every container of the project running, none restarting, none waiting
   sleep "${SETTLE:-20}"
-  (cd "$COMPOSE_DIR" && $DOCKER compose ps --format json 2>/dev/null) | jq -es 'flatten | length > 0 and all(.[]; .State == "running")' >/dev/null
+  (cd "$COMPOSE_DIR" && $DOCKER compose ps --format json 2>/dev/null) | jq -es 'flatten | length > 0 and all(.[]; .State == "running")' >/dev/null || return 1
+  [ -z "$(gates)" ]
 }
 if up && healthy; then
   rm -f "$ENVFILE.before-update"
   echo "updated ${CUR:-unknown} -> $VERSION ($IMAGE)"
 else
+  for g in $(gates); do
+    # the release before does not know the file: it goes with the release that wrote it
+    echo "update: $VERSION waits: $(head -c 512 "$g")" >&2; rm -f "$g"
+  done
   echo "update: $VERSION did not stay up; going back to ${CUR:-the previous image}" >&2
   mv "$ENVFILE.before-update" "$ENVFILE"; up || true
   exit 1

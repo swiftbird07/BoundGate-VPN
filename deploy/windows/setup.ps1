@@ -139,6 +139,30 @@ try {
     }
     $m = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
     if ($m.type -ne 'boundgate-release' -or $m.version -cne $tag) { Stop-Setup "release $tag carries the signed manifest of $($m.version): refusing" }
+    # --- the network's switch (docs/FEATURES.md), as update.sh checks it: a release that
+    # requires a feature runs only where the admin key list this node pinned switched it on;
+    # until then the machine stays on what it has. A first install, or a node without a
+    # signed list yet, is being set up and takes it (its first list gets the requires).
+    $reqProp = $m.PSObject.Properties['requires']
+    $requires = @(if ($reqProp) { $reqProp.Value | ForEach-Object { [string]$_ } })
+    $trustFile = Join-Path $env:ProgramData 'BoundGate\state\admin_trust.json'
+    if ($requires.Count -gt 0 -and (Test-Path -LiteralPath $versionFile) -and (Test-Path -LiteralPath $trustFile)) {
+        $trust = [IO.File]::ReadAllText($trustFile) | ConvertFrom-Json
+        $tv = $trust.PSObject.Properties['version']
+        if ($tv -and [uint64]$tv.Value -ne 0) {
+            $rp = $trust.PSObject.Properties['required']
+            $switched = @(if ($rp) { $rp.Value | ForEach-Object { [string]$_ } })
+            $lacking = @($requires | Where-Object { $switched -cnotcontains $_ })
+            if ($lacking.Count -gt 0) {
+                $why = "$tag requires $($lacking -join ', '), which this network has not switched on (the admin UI, Features)"
+                if ($pointer) {
+                    Write-Host "staying on $((Get-Content -LiteralPath $versionFile -Raw).Trim()): $why"
+                    return
+                }
+                Stop-Setup $why
+            }
+        }
+    }
     # the channel's pointer: signed as a pointer (never a release's signature), of this
     # channel, naming exactly this manifest
     if ($pointer) {

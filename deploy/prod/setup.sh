@@ -668,6 +668,12 @@ hub_addrs: {$HUB: \"127.0.0.1:443\"}   # the hub of this host, through the mux a
   # stands for when it sees the query, so a node that asks its own network's
   # resolver cannot be matched by name at all (docs/ACL.md). The node
   # redirects the host's DNS queries with nftables; nothing to mount.
+  # A reverse proxy (kind 3) keeps the same default: a site's upstream may
+  # be a name only the hubs' resolvers know (a host in a LAN behind a hub),
+  # and the hub's dynamic lists see the proxy's own connections by name
+  # only so. The node gives the host its own resolver back within seconds
+  # when the hub's goes silent or away (docs/ACL.md), so the sites keep
+  # resolving without the overlay.
   if [ -n "$FULL" ]; then
     # aio-full: the sites must not depend on the overlay. nginx resolves
     # their upstreams with this host's resolver, and so do the control
