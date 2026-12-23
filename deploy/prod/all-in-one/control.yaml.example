@@ -6,12 +6,12 @@ behind_mux:
 # Without a mux (this server has port 443 of its address to itself): listen: ":443" and no behind_mux.
 server_name: bg.example.com        # what admins type into the browser
 # node_server_name: nodes.bg.example.com   # default: nodes.<server_name>. Only a TLS name on the same port, needs no DNS record
-# admin_allow: [10.0.0.0/8, 100.96.0.0/16, 203.0.113.7]   # who may reach the admin UI and API at all (handshake refused otherwise); nodes are never restricted
+# admin_allow: [10.0.0.0/8, 100.96.0.0/16, 203.0.113.7]   # who may use the admin UI and API (403 per request otherwise); open to all: the node channel (enrollment included) and the users' sign-in callback with its confirmation
 acme:
   enabled: true                    # admin certificate from Let's Encrypt, validated on port 443 itself (TLS-ALPN-01; passes through the mux)
   email: ""                        # optional: expiry mail from the CA
   # directory_url: https://acme-staging-v02.api.letsencrypt.org/directory   # try the setup without rate limits (browser will warn)
-# Port 443 not reachable from the CA (geo-blocking, admin_allow)? DNS challenge instead: acme.enabled: false,
+# Port 443 not reachable from the CA (geo-blocking, a firewall)? DNS challenge instead: acme.enabled: false,
 # the acme-dns service (docker-compose.yml, profile dns-acme) writes the files below and the control plane
 # reloads them when they change. Any other ACME client that writes PEM files works the same way.
 # tls_cert: /var/lib/boundgate/certs/certificates/bg.example.com.crt

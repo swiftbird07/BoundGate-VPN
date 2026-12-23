@@ -61,7 +61,7 @@ set -eu
 # would start on its release, with whatever that release had to fix.
 # release.sh refuses to tag while the floor of the line it releases is older
 # than that line's last release.
-KIT_FLOOR=v0.4.0
+KIT_FLOOR=v0.5.0
 KIT_FLOOR_STABLE=v0.2.7
 ARGS0=$*   # for the restart as a new script: -q and an action, never anything with spaces
 QUIET=; [ "${1:-}" != "-q" ] || { QUIET=1; shift; }
@@ -91,13 +91,14 @@ say() { [ -n "$QUIET" ] || echo "$*"; }
 die() { echo "update: $*" >&2; exit 1; }
 # the daemons' own update check reads its channel from their configuration,
 # not from here: a stable host whose node.yaml or hub.yaml names none asks
-# beta (setup.sh writes the line since v0.4.0, v0.2.8 on stable)
+# whatever its network prescribes, or beta (setup.sh writes the line since
+# v0.4.0, v0.2.8 on stable)
 # On stderr, also with -q: cron mails it. Once a run, not again after the
 # kit's own restart.
 if [ "$CHANNEL" = stable ] && [ -z "${BOUNDGATE_KIT_RESTARTED:-}" ]; then
   for f in "$COMPOSE_DIR/node.yaml" "$COMPOSE_DIR/hub.yaml"; do
     if [ -f "$f" ] && ! grep -Eq '^update:.*channel: *["'"'"']?stable|^  channel: *["'"'"']?stable' "$f"; then
-      echo "update: note: $(basename "$f") has no update: {channel: stable}; its daemon checks the beta channel for updates. Add the line (docs/DEPLOY.md, \"An install from before v0.4.0\")" >&2
+      echo "update: note: $(basename "$f") has no update: {channel: stable}, so its daemon looks for updates on the channel its network prescribes, or else on beta. Add the line (docs/DEPLOY.md, \"An install from before v0.4.0\")" >&2
     fi
   done
 fi

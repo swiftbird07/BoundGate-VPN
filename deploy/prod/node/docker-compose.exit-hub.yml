@@ -30,6 +30,29 @@
 # (8443); a spoke of a release before that field tries 443 on TCP too and
 # fails over to the other hubs. An .env of before with HUB_PORT keeps
 # both on that port, as before.
+#
+# Or TCP on 443 as well, through the reverse proxy beside it (docs/EXITS.md,
+# "TCP 443 through the reverse proxy"): its passthrough hands hub.boundgate
+# on to 127.0.0.1:8443 with a PROXY header, which the hub reads from its
+# network's gateway, the address the host reaches it from. It needs a
+# release after v0.5.0 on this hub, on the proxy's node beside it and on
+# the control plane (a v0.5.0 hub ignores the block, a v0.5.0 proxy leaves
+# the passthrough out). In this order, so TCP works at every step:
+#   1. here the ipam block of the network below (the gateway is fixed);
+#      node.yaml: tcp_proxy_protocol: {trusted: [172.31.253.1]};
+#      docker compose down && docker compose up -d   # the network gets its range
+#      HUB_TCP_PORT stays public: clients on 8443 come from their own
+#      addresses, which the hub takes as before, without a header
+#   2. admin UI: a passthrough for the hub alone (port 443, hub
+#      127.0.0.1:8443, no names, no control plane) scoped to this host's
+#      proxy; no other passthrough with a hub on 443 may reach that proxy.
+#      Check: openssl s_client -connect <public address>:443
+#      -servername hub.boundgate shows the hub's certificate
+#   3. admin UI: the hub's "TCP port" field emptied, so spokes dial TCP on 443
+#   4. .env: HUB_TCP_PORT=127.0.0.1:8443 (loopback only, nothing public on
+#      8443); docker compose up -d
+# Without the ipam block Docker picks the range anew whenever the network
+# is created, and the gateway in node.yaml goes stale.
 name: boundgate-exit-hub
 
 services:
@@ -64,3 +87,9 @@ services:
 networks:
   hub:
     driver: bridge
+    # TCP through the reverse proxy's passthrough (above): a fixed range, so
+    # that tcp_proxy_protocol.trusted in node.yaml can name the gateway
+    # ipam:
+    #   config:
+    #     - subnet: 172.31.253.0/29
+    #       gateway: 172.31.253.1

@@ -25,19 +25,58 @@
 # can be run again. What it cannot do for you: the DNS record, the firewall
 # (TCP and UDP 443), the OIDC application at your identity provider.
 #
-# BOUNDGATE_CHANNEL=stable sets up a server that follows the stable channel
-# instead of beta (docs/RELEASES.md): its files, its image, its updates.
+# After the kind and the directory it asks for the release channel the
+# server follows, stable or beta (docs/RELEASES.md): its files, its image,
+# its updates. A server set up before keeps the channel its files name. For
+# a new one the default is stable once the stable channel's signed pointer
+# names SETUP_FLOOR (below) or a later release, beta until then.
+# BOUNDGATE_CHANNEL=stable or =beta answers it beforehand. What the
+# channel's release does not know yet (the exit: block before v0.3.0) is
+# neither asked for nor written.
 #
 # Settings for unusual cases: BOUNDGATE_REF (a tag or branch instead of the
 # channel's release), BOUNDGATE_REPO (owner/name on GitHub), BOUNDGATE_KIT_URL
-# (where deploy/prod is served from), BOUNDGATE_SETUP_INPUT (answers from a
-# file, one per line, instead of the terminal).
+# (where deploy/prod is served from, release_keys among it),
+# BOUNDGATE_RELEASES_URL (where the channels' pointers are read from,
+# <url>/channel-<name>/<name>.json), BOUNDGATE_SETUP_INPUT (answers from a
+# file, one per line, instead of the terminal: every question in the order
+# it is asked; a file written for a release before 1.0 has to be adjusted).
 set -eu
 
 REPO=${BOUNDGATE_REPO:-swiftbird07/BoundGate-VPN}
 PUBLIC_IMAGE=ghcr.io/swiftbird07/boundgate
+RELEASES=${BOUNDGATE_RELEASES_URL:-https://github.com/$REPO/releases/download}
+# the release keys the stable pointer is checked with: this script's own
+# kit (main's, where the script comes from), not the files of a release
+KEYS_URL=${BOUNDGATE_KIT_URL:-https://raw.githubusercontent.com/$REPO/main/deploy/prod}/release_keys
+# SETUP_FLOOR: the oldest release whose kit and programs know everything
+# this script writes for it. Stable is the default channel of a new server
+# once its signed pointer names this release or a later one, and a release
+# older than this is told what it is not given. Raise it only when setup.sh
+# starts to write something an older release does not know (a new setting,
+# a new file of the kit), to the first release that knows it; not with every
+# release (that is update.sh's KIT_FLOOR, a different thing). v0.4.0: the
+# all-in-one kit's control image and the control plane's geoip: block (v0.3.0
+# has neither).
+SETUP_FLOOR=v0.4.0
 
 say() { printf '%s\n' "$*" >&2; }
+# cleanup, at every end of the run: the terminal's echo while a secret is
+# read, the temporary files, and while NEW_DIRS names them the directories
+# the run made for DIR (deepest first; rmdir, so only while empty). Ctrl-C
+# and TERM end the run through exit, so that it runs under dash too, which
+# skips the EXIT trap of a shell a signal ends.
+ECHO_OFF=; TMPD=; NEW_DIRS=
+cleanup() {
+  # a signal in the middle of `IFS= read` finds IFS empty there
+  IFS=' '
+  [ -z "$ECHO_OFF" ] || stty echo <&3 2>/dev/null || :
+  [ -z "$TMPD" ] || rm -rf "$TMPD"
+  for _d in $NEW_DIRS; do rmdir "$_d" 2>/dev/null || break; done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 die() { printf 'setup: %s\n' "$*" >&2; exit 1; }
 
 # ---- questions: from the terminal, also when the script itself arrives on stdin ----
@@ -64,9 +103,9 @@ confirm() { # confirm QUESTION DEFAULT(y|n)
 }
 secret() { # secret VAR QUESTION: not echoed; may stay empty
   printf '%s: ' "$2" >&2
-  if [ -t 3 ]; then stty -echo <&3; trap 'stty echo <&3; rm -rf "$TMPD"' EXIT INT TERM; fi
+  if [ -t 3 ]; then ECHO_OFF=1; stty -echo <&3; fi
   IFS= read -r _s <&3 || _s=
-  if [ -t 3 ]; then stty echo <&3; trap 'rm -rf "$TMPD"' EXIT; trap - INT TERM; say ""; fi
+  if [ -t 3 ]; then stty echo <&3; ECHO_OFF=; say ""; fi
   eval "$1=\$_s"
 }
 
@@ -81,8 +120,15 @@ IP4_RE='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0
 DNS_RE="^(none|$IP4_RE([ ,]+$IP4_RE)*)\$"
 
 # keep FILE if it exists; otherwise write stdin to it
+# A link at the name is never written through: on a later run state/control
+# belongs to the control plane, and a link it put there (dangling, so -e is
+# false) would have root create a file where it points, with a secret in
+# it. A link to nothing is said as such and left alone; noclobber makes the
+# write itself refuse a link to nothing that came in the meantime.
 write_new() {
-  if [ -e "$1" ]; then say "   kept    $1"; cat >/dev/null; else cat > "$1"; say "   wrote   $1"; fi
+  if [ -L "$1" ] && [ ! -e "$1" ]; then say "   NOT written $1: it is a link to nothing (remove it and run setup again)"; cat >/dev/null
+  elif [ -e "$1" ]; then say "   kept    $1"; cat >/dev/null
+  else (set -C; cat > "$1") || die "could not write $1"; say "   wrote   $1"; fi
 }
 # the user the control plane (and lego) run as in the all-in-one kit; nodes and
 # the hub run as root, but without CAP_DAC_OVERRIDE, so root must own their files
@@ -211,30 +257,79 @@ kit() {
   curl -fsSL --proto '=https,file' -o "$GOT" "$KIT/$1" && [ -s "$GOT" ] || die "cannot download $KIT/$1"
 }
 
+# newer CURRENT CANDIDATE: is CANDIDATE a later version than CURRENT? (as update.sh)
+newer() {
+  a=${1#v}; b=${2#v}
+  for i in 1 2 3; do
+    x=$(echo "$a" | cut -d. -f$i); y=$(echo "$b" | cut -d. -f$i)
+    case "$x$y" in *[!0-9]*|'') return 1 ;; esac
+    [ "$y" -gt "$x" ] && return 0; [ "$y" -lt "$x" ] && return 1
+  done
+  return 1
+}
+
+# stable_default: CH_DEFAULT, the default of the channel question. stable
+# once the stable channel's release is SETUP_FLOOR or later, beta until then:
+# an older stable lacks what this script sets up. Its version comes from the
+# channel's signed pointer only, checked as update.sh checks it (the release
+# keys of the kit, namespace boundgate-channel); a pointer that cannot be
+# read or does not verify leaves beta, and says so. STABLE_BAD: why a
+# pointer that was read is not believed (choose_channel then refuses stable).
+stable_default() {
+  CH_DEFAULT=beta; STABLE_VERIFIED=; STABLE_BAD=
+  sp=$TMPD/stable.json
+  if ! command -v ssh-keygen >/dev/null 2>&1; then
+    say "   (ssh-keygen is missing, so the stable channel's signed pointer cannot be checked: beta is the default)"
+    return 0
+  fi
+  # -Y verify came with OpenSSH 8.1; an older one lists no -Y in its usage
+  if ! ssh-keygen '-?' 2>&1 | grep -q -- '-Y verify'; then
+    say "   (ssh-keygen here cannot verify signatures (OpenSSH before 8.1), so the stable channel's pointer cannot be checked: beta is the default)"
+    return 0
+  fi
+  if ! curl -fsSL --proto '=https,file' --max-time 60 -o "$sp" "$RELEASES/channel-stable/stable.json" \
+     || ! curl -fsSL --proto '=https,file' --max-time 60 -o "$sp.sig" "$RELEASES/channel-stable/stable.json.sig" \
+     || ! curl -fsSL --proto '=https,file' --max-time 60 -o "$TMPD/release_keys" "$KEYS_URL"; then
+    say "   (the stable channel's signed pointer could not be read: beta is the default)"
+    return 0
+  fi
+  grep -v '^[[:space:]]*#' "$TMPD/release_keys" | grep . | sed 's/^/boundgate-release /' > "$TMPD/allowed" || true
+  if ! [ -s "$TMPD/allowed" ] || ! ssh-keygen -Y verify -f "$TMPD/allowed" -I boundgate-release -n boundgate-channel -s "$sp.sig" < "$sp" >/dev/null 2>&1; then
+    STABLE_BAD="does not verify against the release keys here"
+    say "   (the stable channel's pointer $STABLE_BAD: beta is the default)"
+    return 0
+  fi
+  if ! grep -q '"type": *"boundgate-channel"' "$sp" || ! grep -q '"channel": *"stable"' "$sp"; then
+    STABLE_BAD="is not one of channel stable"
+    say "   (the signed pointer at channel-stable $STABLE_BAD: beta is the default)"
+    return 0
+  fi
+  sv=$(sed -n 's/.*"version": *"\(v[0-9][0-9.]*\)".*/\1/p' "$sp" | head -1)
+  if ! printf '%s' "$sv" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+    STABLE_BAD="names no release"
+    say "   (the stable channel's pointer $STABLE_BAD: beta is the default)"
+    return 0
+  fi
+  # choose_channel takes the release from this verified copy if stable it is
+  STABLE_VERIFIED=$sv
+  if newer "$sv" "$SETUP_FLOOR"; then
+    say "   (stable is still $sv; beta is the default until stable reaches $SETUP_FLOOR)"
+    return 0
+  fi
+  CH_DEFAULT=stable
+}
+
 main() {
   [ "$(uname -s)" = Linux ] || die "this sets up a Linux server; for a Mac there is the app (docs/MACOS-APP.md)"
   for t in curl grep sed; do command -v $t >/dev/null 2>&1 || die "$t is needed"; done
   docker compose version >/dev/null 2>&1 || die "docker with the compose plugin is needed (https://docs.docker.com/engine/install/), and this user must be allowed to use it"
   [ -e /dev/net/tun ] || say "note: /dev/net/tun is missing; a node cannot make its tunnel device without it (modprobe tun)"
+  case "${BOUNDGATE_CHANNEL:-}" in ''|beta|stable) ;; *) die "BOUNDGATE_CHANNEL must be beta or stable, not $BOUNDGATE_CHANNEL" ;; esac
   open_input
-  TMPD=$(mktemp -d); trap 'rm -rf "$TMPD"' EXIT
-
-  # ---- which files: those of the channel's release, so that they fit the image ----
-  CHANNEL=${BOUNDGATE_CHANNEL:-beta}
-  case "$CHANNEL" in beta|stable) ;; *) die "BOUNDGATE_CHANNEL must be beta or stable, not $CHANNEL" ;; esac
-  TAG=latest; [ "$CHANNEL" != stable ] || TAG=stable   # the image tag that follows the channel; latest is beta
-  REF=${BOUNDGATE_REF:-}
-  if [ -z "$REF" ]; then
-    # the pointer only picks the files here: update.sh verifies its signature
-    # before anything is pulled, and starts no older than this release
-    ptr=$(curl -fsSL "https://github.com/$REPO/releases/download/channel-$CHANNEL/$CHANNEL.json") || die "cannot read channel $CHANNEL from https://github.com/$REPO"
-    REF=$(printf '%s\n' "$ptr" | sed -n 's/.*"version": *"\(v[0-9][0-9.]*\)".*/\1/p' | head -1)
-    printf '%s' "$REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die "channel $CHANNEL names no release"
-  fi
-  KIT=${BOUNDGATE_KIT_URL:-https://raw.githubusercontent.com/$REPO/$REF/deploy/prod}
+  TMPD=$(mktemp -d)
 
   say ""
-  say "BoundGate setup ($REF, channel $CHANNEL)"
+  say "BoundGate setup"
   say ""
   say "  1  aio-basic: control plane and hub on this server (the first server of an installation)"
   say "  2  node: a node on this server: subnet router, exit node, another hub, or workload endpoint"
@@ -250,10 +345,17 @@ main() {
   FULL=
   if [ "$KIND" = 5 ]; then FULL=1; KIND=1; full_preflight; fi
   ask DIR "Directory for the configuration and state" /opt/boundgate '^/[A-Za-z0-9._/-]+$' "an absolute path without spaces"
+  # the directories made here, DIR and parents it lacked, go again when the
+  # run stops before the channel and its files are settled (choose_channel)
+  _p=$DIR
+  while [ ! -d "$_p" ]; do NEW_DIRS="$NEW_DIRS $_p"; _p=$(dirname "$_p"); done
   mkdir -p "$DIR" || die "cannot create $DIR"
   cd "$DIR"
   # what the questions below may set (set -u: next_steps reads them)
-  NEW_IDENTITY=; PROFILE=; PROFILES_DIR=; RESOLVER=; HUB_ROLE=1; HUB_DNS=
+  # CONTROL_ADDR: aio-full's proxy node only, never from the environment
+  NEW_IDENTITY=; PROFILE=; PROFILES_DIR=; RESOLVER=; HUB_ROLE=1; HUB_DNS=; PUBLIC=; NODE_HUB=; NODE_EXIT=; CONTROL_ADDR=
+  # a hub that is an exit (exit_questions), the MaxMind key aio-full asks once, the module's secrets (setup_proxy)
+  EXIT_PRIORITY=0; EXIT_CAPACITY=1000; EXIT_MODE=failover; SECRETS_LEFT=; MAXMIND_ASKED=; FULL_MAXMIND=
   # a reverse proxy kit of v0.2.0 ran the proxy as a node of its own; it is
   # moved by hand, not set up over (docs/REVERSE-PROXY.md)
   if [ -e reverse-proxy.yaml ] && [ ! -e docker-compose.reverse-proxy.yml ]; then
@@ -280,6 +382,8 @@ main() {
   elif [ -e docker-compose.yml ]; then
     confirm "There is a setup in $DIR already. Existing files are kept, missing ones written. Continue?" n || exit 0
   fi
+  choose_channel
+  NEW_DIRS=
   TPM=softkey
   tpm_device() { if [ $TPM = tpm2 ]; then sed 's|^      # - /dev/tpmrm0:/dev/tpmrm0|      - /dev/tpmrm0:/dev/tpmrm0|'; else cat; fi; }
   if [ -z "$ADD_TO_NODE" ]; then
@@ -323,6 +427,105 @@ main() {
     STARTED=1
   else STARTED=; fi
   next_steps
+}
+
+# choose_channel: CHANNEL, and with it the release whose files are set up
+# (REF, KIT) and the image tag (TAG), so that kit files, images, update.env
+# and the daemons' update: line follow one channel. Asked unless
+# BOUNDGATE_CHANNEL answers it. A server set up before keeps the channel its
+# files name: that is the default, and another answer stops, since the kept
+# update.env and configuration would go on following the old one (the
+# channel is changed by hand: docs/DEPLOY.md, Which channel). A new server:
+# stable once the stable channel's signed pointer names SETUP_FLOOR or a
+# later release (stable_default), beta for one that should have every
+# release first (docs/RELEASES.md, Channels). Stable is not set up from a
+# pointer stable_default found not to verify
+choose_channel() {
+  KEPT=$(kept_channel "$DIR" ${FULL:+"$DIR/proxy"}) || exit 1
+  STABLE_VERIFIED=; STABLE_BAD=
+  if [ -n "${BOUNDGATE_CHANNEL:-}" ]; then
+    CHANNEL=$BOUNDGATE_CHANNEL
+    case "$CHANNEL" in beta|stable) ;; *) die "BOUNDGATE_CHANNEL must be beta or stable, not $CHANNEL" ;; esac
+  else
+    say ""
+    say "Release channel: stable gets a line after it ran on beta for at least six weeks, and only fixes after that;"
+    say "beta gets every release first (docs/RELEASES.md)."
+    if [ -n "$KEPT" ]; then
+      CH_DEFAULT=$KEPT
+      say "   (the server in $DIR follows $KEPT)"
+    else
+      stable_default
+    fi
+    ask CHANNEL "Which channel should this server follow? (stable/beta)" "$CH_DEFAULT" '^(stable|beta)$' "stable or beta"
+    # stable_default read stable's pointer and did not believe it: update.sh
+    # would refuse it as well, after the files were written
+    [ "$CHANNEL" != stable ] || [ -z "$STABLE_BAD" ] \
+      || die "the stable channel's pointer at $RELEASES/channel-stable $STABLE_BAD, so this server is not set up on stable: answer beta, or check BOUNDGATE_RELEASES_URL and the release_keys of the kit and run this again; nothing was changed"
+  fi
+  [ -z "$KEPT" ] || [ "$CHANNEL" = "$KEPT" ] \
+    || die "the server in $DIR follows $KEPT, and setup.sh keeps the files it finds: it does not move a server to $CHANNEL. To change the channel: BOUNDGATE_CHANNEL=$CHANNEL in update.env and update: {channel: $CHANNEL} in node.yaml or hub.yaml (docs/DEPLOY.md, Which channel), then run this again; nothing was changed"
+  TAG=latest; [ "$CHANNEL" != stable ] || TAG=stable   # the image tag that follows the channel; latest is beta
+  REF=${BOUNDGATE_REF:-}
+  if [ -z "$REF" ] && [ "$CHANNEL" = stable ] && [ -n "$STABLE_VERIFIED" ]; then
+    # the pointer stable_default verified: not read a second time
+    REF=$STABLE_VERIFIED
+  elif [ -z "$REF" ]; then
+    # the pointer only picks the files here: update.sh verifies its signature
+    # before anything is pulled, and starts no older than this release
+    ptr=$(curl -fsSL --proto '=https,file' "$RELEASES/channel-$CHANNEL/$CHANNEL.json") || die "cannot read channel $CHANNEL from $RELEASES"
+    REF=$(printf '%s\n' "$ptr" | sed -n 's/.*"version": *"\(v[0-9][0-9.]*\)".*/\1/p' | head -1)
+    printf '%s' "$REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die "channel $CHANNEL names no release"
+  fi
+  KIT=${BOUNDGATE_KIT_URL:-https://raw.githubusercontent.com/$REPO/$REF/deploy/prod}
+  say ""
+  say "Setting up the files of $REF, channel $CHANNEL"
+  # what this script writes that an older release does not know is left out
+  # (the exit: block came with v0.3.0); its example says what it knows
+  kit node/node.yaml.example
+  EXIT_KNOWN=; ! grep -qx '# exit:' "$GOT" || EXIT_KNOWN=1
+  if printf '%s' "$REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' && newer "$REF" "$SETUP_FLOOR"; then
+    say "   note: $REF is older than what this script writes for ($SETUP_FLOOR): what $REF does not know is not asked for nor written"
+  fi
+}
+
+# kept_channel DIR...: the channel the kit files kept in these directories
+# name: BOUNDGATE_CHANNEL in update.env, the update: line of node.yaml or
+# hub.yaml (flow or block style). Files there that name none follow beta,
+# which is what update.sh and the daemons take without a setting. Nothing
+# when there are no such files; stops when they name two channels
+kept_channel() {
+  _k=; _any=; CR=$(printf '\r')
+  for d in "$@"; do
+    for f in "$d/update.env" "$d/node.yaml" "$d/hub.yaml"; do
+      [ -f "$f" ] || continue
+      _any=1
+      # a file that cannot be read names no channel: not beta either
+      [ -r "$f" ] || die "cannot read $f, which names the channel the server follows: run this as a user who can read it; nothing was changed"
+      case $f in
+        # read as update.sh reads it: sourced (in a subshell of its own, and
+        # without the BOUNDGATE_CHANNEL this script was given); one that does
+        # not source stops update.sh as well
+        */update.env) _c=$( (unset BOUNDGATE_CHANNEL; . "$f" >/dev/null 2>&1 || exit 1; printf '%s' "${BOUNDGATE_CHANNEL:-}") ) \
+                        || die "cannot read $f: it does not run as a shell file, as update.sh reads it (sh -n $f says where); fix it and run this again, nothing was changed" ;;
+        # update: {channel: X} (only inside the braces: not a comment behind
+        # them), or update: with "  channel: X" below it
+        *) _c=$(tr -d '\r' < "$f" | sed -nE -e 's/^update: *\{[^}#]*channel: *["'\'']?([A-Za-z]+).*/\1/p' \
+                -e '/^update: *(#.*)?$/,/^[^ #]/ s/^ +channel: *["'\'']?([A-Za-z]+).*/\1/p') ;;
+      esac
+      for c in $_c; do
+        case "$c" in
+          beta|stable) ;;
+          # a carriage return (Windows line ends) is said, not printed
+          *"$CR") die "$f names the channel $(printf '%s' "$c" | tr -d '\r') with a carriage return after it (Windows line ends): beta or stable without one (docs/RELEASES.md, Channels)" ;;
+          *) die "$f names the channel $c: beta or stable (docs/RELEASES.md, Channels)" ;;
+        esac
+        [ -z "$_k" ] || [ "$_k" = "$c" ] || die "the kept files in $d name two channels, $_k and $c ($f): make them one (docs/DEPLOY.md, Which channel) and run this again; nothing was changed"
+        _k=$c
+      done
+    done
+  done
+  [ -n "$_k" ] || [ -z "$_any" ] || _k=beta
+  printf '%s' "$_k"
 }
 
 # full_preflight: what aio-full needs beyond aio-basic
@@ -449,24 +652,32 @@ setup_control() {
   say "  1  hub: clients connect to this server and reach what the nodes behind it offer"
   say "  2  hub and exit node: clients can also send all their traffic out through this server"
   ask HUB_ROLE "What should the hub be?" 1 '^[12]$' "1 or 2"
-  HUB_DNS=
+  HUB_DNS=; MAXMIND=; MAXMIND_ASKED=
   if [ "$HUB_ROLE" = 2 ]; then
-    # an iPhone with the default route in the tunnel takes its resolvers
-    # from the tunnel only (docs/IOS.md); the hub forwards them like any
-    # other traffic out of its exit
-    say ""
-    say "DNS resolvers the hub offers its clients. The apps (iOS, Android) resolve through them, and so"
-    say "does every Linux node with resolver: hub (setup.sh's default for a node) while its overlay is up."
-    say "The ones this server uses are the default, if it has any the hub can forward to."
-    while :; do
-      ask HUB_DNS "Resolvers, separated by commas (none: no resolvers)" "$(host_resolvers)" "$DNS_RE" "IPv4 addresses like 185.12.64.1, 185.12.64.2, or none"
-      [ "$HUB_DNS" = none ] && { HUB_DNS=; break; }
-      HUB_DNS=$(printf '%s' "$HUB_DNS" | tr ',' ' ' | awk '{$1=$1; gsub(/ /, ", "); print}')
-      # a resolver on the hub's own host is not one the hub forwards to
-      printf '%s\n' "$HUB_DNS" | tr -d ' ' | tr ',' '\n' | grep -Eq '^(127|0)\.' || break
-      say "   not a loopback address or 0.x: the clients' queries go out of the hub's exit"
-    done
+    hub_dns_question
+    exit_questions
   fi
+  # the globe of the Mesh page draws what the exits carry by destination
+  # country; the control plane maps the prefixes they report with its own
+  # GeoLite2 database (#40). Asked whatever this hub is: an exit added later
+  # needs it as well. aio-full's reverse proxy takes the same key (setup_proxy).
+  # Asked only when the release's example can take it: an older one has no
+  # geoip block, and a key given then would end the run after all the
+  # questions (control_geoip's check below)
+  kit all-in-one/control.yaml.example
+  if grep -qx '# geoip:' "$GOT" && grep -q '^#   maxmind_license_key_file: /var/lib/boundgate/maxmind.key' "$GOT"; then
+    say ""
+    say "The Mesh page's globe can show where the exit traffic goes, by country. The control plane maps it"
+    say "with MaxMind's free GeoLite2 database, which needs a license key (maxmind.com, GeoLite2)."
+    [ -z "$FULL" ] || say "The reverse proxy on this server gates by country with the same key."
+    secret MAXMIND "MaxMind license key (not shown; empty: none, or later into $DIR/state/control/maxmind.key)"
+    MAXMIND_ASKED=1
+  else
+    say ""
+    say "(The control plane of $REF cannot map exit traffic to countries yet: no MaxMind key is asked.)"
+  fi
+  # aio-full: the reverse proxy in proxy/ takes the same answer (setup_proxy)
+  FULL_MAXMIND=; [ -z "$FULL" ] || FULL_MAXMIND=$MAXMIND
 
   say ""
   # everything is downloaded and edited first, and written only when the
@@ -475,25 +686,45 @@ setup_control() {
   kit all-in-one/docker-compose.yml; tpm_device < "$GOT" > "$TMPD/compose.yml"
   [ -z "$FULL" ] || { kit all-in-one/docker-compose.full.yml; cp "$GOT" "$TMPD/compose.full.yml"; }
   kit all-in-one/control.yaml.example; sed -e "s/bg\.example\.com/$NAME/g" -e "s|^  email: \"\".*|  email: \"$EMAIL\"|" \
-    -e "s|^  issuer: .*|  issuer: $ISSUER|" -e "s|^  client_id: .*|  client_id: $CLIENT|" -e "s|^  group: admins.*|  group: \"$GROUP\"|" "$GOT" | full_control > "$TMPD/control.yaml"
-  kit all-in-one/hub.yaml.example; sed -e "s/bg\.example\.com/$NAME/g" -e "s|^name: hub1.*|name: $HUB|" -e "s|^key_kind: softkey.*|key_kind: $TPM|" "$GOT" | full_hub | hub_exit | daemon_channel > "$TMPD/hub.yaml"
+    -e "s|^  issuer: .*|  issuer: $ISSUER|" -e "s|^  client_id: .*|  client_id: $CLIENT|" -e "s|^  group: admins.*|  group: \"$GROUP\"|" "$GOT" | full_control | control_geoip > "$TMPD/control.yaml"
+  kit all-in-one/hub.yaml.example; sed -e "s/bg\.example\.com/$NAME/g" -e "s|^name: hub1.*|name: $HUB|" -e "s|^key_kind: softkey.*|key_kind: $TPM|" "$GOT" | full_hub | hub_exit | hub_exit_block | daemon_channel > "$TMPD/hub.yaml"
   kit all-in-one/mux.yaml.example; sed -e "s/bg\.example\.com/$NAME/g" "$GOT" | full_mux > "$TMPD/mux.yaml"
   [ -z "$FULL" ] || full_check "$TMPD"
   [ "$HUB_ROLE" != 2 ] || exit_check "$TMPD"
+  [ -z "$MAXMIND" ] || { grep -qx "geoip:" "$TMPD/control.yaml" && grep -q "^  maxmind_license_key_file: /var/lib/boundgate/maxmind.key" "$TMPD/control.yaml"; } \
+    || die "the examples of $REF have no geoip block to switch on (control.yaml); nothing was written. Leave the MaxMind key empty and add it by hand (docs/MESH.md)"
   grep -qx "update: {channel: $CHANNEL} .*" "$TMPD/hub.yaml" && [ "$(grep -c '^update:' "$TMPD/hub.yaml")" = 1 ] \
     || die "the examples of $REF have an update block of their own (hub.yaml); nothing was written"
   write_new docker-compose.yml < "$TMPD/compose.yml"
   write_new control.yaml < "$TMPD/control.yaml"
   write_new hub.yaml < "$TMPD/hub.yaml"
   # a hub.yaml kept from before has the roles it had
-  if [ "$HUB_ROLE" = 2 ] && ! grep -q '^roles: \[[^]#]*exit-node' hub.yaml; then
-    say "   note: the kept hub.yaml asks for no exit-node: add role and prefix by hand (docs/DEPLOY.md, The hub)"
+  if [ "$HUB_ROLE" = 2 ] && ! has_role hub.yaml exit-node; then
+    say "   note: the kept hub.yaml asks for no exit-node: add role, prefix and the exit: block by hand (docs/DEPLOY.md, The hub; docs/EXITS.md)"
     HUB_ROLE=1
   fi
   write_new mux.yaml < "$TMPD/mux.yaml"
   (umask 077; mkdir -p state/control state/hub state/certs); mkdir -p logs/control logs/hub
   if [ -n "$OIDC_SECRET" ]; then (umask 077; printf '%s\n' "$OIDC_SECRET" | write_new state/control/oidc.secret); fi
   OIDC_SECRET=
+  if [ -n "$MAXMIND" ]; then
+    if [ -d state/control ] && [ ! -w state/control ]; then
+      # a later run that is not root: the directory is the control plane's
+      say "   note: state/control is not writable here: put the MaxMind key into $DIR/state/control/maxmind.key"
+      say "         yourself (one line, chmod 600, owner $CONTROL_UID)"
+    else
+      (umask 077; printf "%s\n" "$MAXMIND" | write_new state/control/maxmind.key)
+      # a later run: the directory is the control plane's already and is not
+      # handed over again, the new file has to be (the first run's is, below)
+      if [ "$(ls -nd state/control | awk '{print $3}')" = "$CONTROL_UID" ]; then own "$CONTROL_UID" state/control/maxmind.key; fi
+    fi
+    grep -q "^  maxmind_license_key_file: " control.yaml || {
+      say "   note: the kept control.yaml has no geoip block: add these two lines to it (docs/MESH.md)"
+      say "         geoip:"
+      say "           maxmind_license_key_file: /var/lib/boundgate/maxmind.key"
+    }
+  fi
+  MAXMIND=
   # port 443 is shared by control plane and hub through the mux (other layouts: docs/DEPLOY.md)
   touch .env; grep -q '^COMPOSE_PROFILES=' .env || echo 'COMPOSE_PROFILES=mux' >> .env
   if [ -n "$FULL" ]; then
@@ -504,6 +735,54 @@ setup_control() {
       say "   added   COMPOSE_FILE to .env"
     fi
   fi
+}
+
+# hub_dns_question: the resolvers a hub that is an exit offers (HUB_DNS,
+# empty for none).
+# An iPhone with the default route in the tunnel takes its resolvers from
+# the tunnel only (docs/IOS.md); the hub forwards them like any other
+# traffic out of its exit
+hub_dns_question() {
+  say ""
+  say "DNS resolvers the hub offers its clients. The apps (iOS, Android) resolve through them, and so"
+  say "does every Linux node with resolver: hub (setup.sh's default for a node) while its overlay is up."
+  say "The ones this server uses are the default, if it has any the hub can forward to."
+  while :; do
+    ask HUB_DNS "Resolvers, separated by commas (none: no resolvers)" "$(host_resolvers)" "$DNS_RE" "IPv4 addresses like 185.12.64.1, 185.12.64.2, or none"
+    [ "$HUB_DNS" = none ] && { HUB_DNS=; break; }
+    HUB_DNS=$(printf '%s' "$HUB_DNS" | tr ',' ' ' | awk '{$1=$1; gsub(/ /, ", "); print}')
+    # a resolver on the hub's own host is not one the hub forwards to
+    printf '%s\n' "$HUB_DNS" | tr -d ' ' | tr ',' '\n' | grep -Eq '^(127|0)\.' || break
+    say "   not a loopback address or 0.x: the clients' queries go out of the hub's exit"
+  done
+}
+
+# exit_questions: how a hub that is an exit serves as one of several (the
+# exit: block of hub.yaml or node.yaml, docs/EXITS.md). The defaults are
+# what the hub takes without the block
+exit_questions() {
+  if [ -z "$EXIT_KNOWN" ]; then
+    say "   (the hubs of $REF know no exit: block: no exit settings are asked, the hub takes the defaults of one exit)"
+    return 0
+  fi
+  say ""
+  say "Clients choose between several exit nodes by these (docs/EXITS.md); with a single exit the defaults do."
+  ask EXIT_PRIORITY "Exit priority: the failover order, lowest first" 0 '^(0|[1-9][0-9]{0,3})$' "a number: 0, 1, 2, ..."
+  ask EXIT_CAPACITY "This server's uplink in Mbit/s, in and out together" 1000 '^[1-9][0-9]{0,5}$' "a number of megabits like 1000"
+  ask EXIT_MODE "failover (one exit at a time) or balance (flows spread over the exits); the same on every exit" failover '^(failover|balance)$' "failover or balance"
+}
+# exit_block: the exit: block of a hub that is an exit (exit_questions)
+exit_block() {
+  [ -n "$EXIT_KNOWN" ] || return 0   # a release before v0.3.0 (choose_channel)
+  printf '%-35s# %s\n' 'exit:' 'one of several exits: clients choose by these (docs/EXITS.md)' \
+    "  priority: $EXIT_PRIORITY" 'failover order, lowest first; the other exits name theirs' \
+    "  capacity_mbps: $EXIT_CAPACITY" 'the uplink, in and out together' \
+    "  mode: $EXIT_MODE" 'failover or balance, the same on every exit'
+}
+# hub_exit_block: hub.yaml with the exit: block when the hub is an exit
+hub_exit_block() {
+  cat
+  [ "$HUB_ROLE" != 2 ] || exit_block
 }
 
 # daemon_channel: the channel for the daemon's own update check, which
@@ -529,6 +808,7 @@ hub_exit() {
 exit_check() {
   grep -q '^roles: \[hub, exit-node\] ' "$1/hub.yaml" && grep -q '^  - {prefix: 0.0.0.0/0, mode: snat} ' "$1/hub.yaml" \
     && { [ -z "$HUB_DNS" ] || grep -qxF "dns: [$HUB_DNS]" "$1/hub.yaml"; } \
+    && [ "$(grep -c '^exit:' "$1/hub.yaml")" = "$([ -n "$EXIT_KNOWN" ] && echo 1 || echo 0)" ] \
     || die "the examples of $REF do not take the exit node edits (hub.yaml); nothing was written. Choose 1 and add the role by hand (docs/DEPLOY.md)"
 }
 # host_resolvers: the IPv4 resolvers this server uses, comma-separated:
@@ -578,6 +858,13 @@ full_control() {
   if [ -z "$FULL" ]; then cat; return; fi
   sed -e 's|^# proxy:$|proxy:|' -e 's|^#   enabled: true$|  enabled: true|' -e 's|^#   crs_updates: |  crs_updates: |'
 }
+# control_geoip: the geoip block switched on when a MaxMind key was given;
+# the key goes into state/control/maxmind.key (the control plane's
+# /var/lib/boundgate/maxmind.key)
+control_geoip() {
+  if [ -z "$MAXMIND" ]; then cat; return; fi
+  sed -e 's|^# geoip:$|geoip:|' -e 's|^#   maxmind_license_key_file: \(/var/lib/boundgate/maxmind.key\)\(.*\)$|  maxmind_license_key_file: \1\2|'
+}
 
 setup_node() {
   say ""
@@ -612,11 +899,28 @@ prefixes:
   - {prefix: $PREFIX, mode: $MODE}" ;;
     2) EXTRA="roles: [exit-node]
 prefixes:
-  - {prefix: 0.0.0.0/0, mode: snat}" ;;
+  - {prefix: 0.0.0.0/0, mode: snat}"
+       # clients hold tunnels to hubs only: they reach this exit through
+       # their hub, and only while no hub is an exit (docs/EXITS.md)
+       say "   note: clients reach an exit that is no hub through their hub, and only while no hub is an exit;"
+       say "   a hub that is an exit too (3, then y) is one of several exits the clients choose from (docs/EXITS.md)" ;;
     3) ask PUBLIC "Public DNS name or address of this machine, as clients reach it" "" '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' "a name or an IPv4 address"
-       EXTRA="roles: [hub]
+       ask HUB_EXIT "Should the hub be an exit node too, so that clients can send all their traffic out through it? (y/n)" n '^[YyNn]$' "y or n"
+       case "$HUB_EXIT" in
+         [Yy]) HUB_ROLE=2
+               hub_dns_question
+               exit_questions
+               EXTRA="roles: [hub, exit-node]
+prefixes:
+  - {prefix: 0.0.0.0/0, mode: snat}
+listen: \":443\"
+public_addr: \"$PUBLIC:443\"${HUB_DNS:+
+dns: [$HUB_DNS]  # what clients resolve with while this hub is their primary}
+$(exit_block)" ;;
+         *) EXTRA="roles: [hub]
 listen: \":443\"
 public_addr: \"$PUBLIC:443\"" ;;
+       esac ;;
     4) EXTRA="roles: [endpoint]" ;;
   esac
   [ -z "$FULL" ] || EXTRA="$EXTRA
@@ -717,6 +1021,32 @@ log_dir: /var/log/boundgate
 log_stdout: true
 EOF
   (umask 077; mkdir -p state); mkdir -p logs
+  # a node.yaml kept from before has the roles and the address it had: the
+  # next steps go by what it asks for (as setup_control does for hub.yaml)
+  NODE_HUB=; NODE_EXIT=
+  if has_role node.yaml hub; then
+    NODE_HUB=1
+    PUBLIC=$(sed -n 's/^public_addr: *"\{0,1\}\([^" #]*\).*/\1/p' node.yaml | head -1)
+    if has_role node.yaml exit-node; then NODE_EXIT=1; fi
+  elif [ "$ROLE" = 3 ]; then
+    say "   note: the kept node.yaml asks for no hub role: confirm the node with what it asks for, or add role, listen and public_addr by hand (deploy/prod/node/node.yaml.example)"
+  fi
+  if [ "$HUB_ROLE" = 2 ] && [ -z "$NODE_EXIT" ]; then
+    say "   note: the kept node.yaml asks for no exit-node: add role, prefix and the exit: block by hand (docs/EXITS.md)"
+  fi
+}
+
+# has_role FILE ROLE: whether FILE's roles: list names ROLE, written as a
+# flow list (roles: [hub, exit-node]) or a block list (roles: then - hub)
+has_role() {
+  awk '
+    { sub(/\r$/, "") }
+    /^roles:/ { s = $0; sub(/^roles:[ \t]*/, "", s); sub(/[ \t]*#.*/, "", s)
+      if (s ~ /^\[/) { gsub(/[][ \t"\047]/, "", s); n = split(s, a, ","); for (i = 1; i <= n; i++) if (a[i] != "") print a[i]; exit }
+      block = 1; next }
+    block && /^[ \t]*(#.*)?$/ { next }
+    block && /^[ \t]*-/ { s = $0; sub(/^[ \t]*-[ \t]*/, "", s); sub(/[ \t]*#.*/, "", s); gsub(/["\047]/, "", s); print s; next }
+    block { exit }' "$1" | grep -qx "$2"
 }
 
 # setup_proxy adds the reverse proxy module to the node of this directory
@@ -728,6 +1058,11 @@ setup_proxy() {
   ask EMAIL "E-mail address for the Let's Encrypt account (empty: no certificates from ACME)" "${EMAIL:-}" '^([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+)?$' "an e-mail address, or nothing"
   say "The proxy obtains certificates with Cloudflare DNS-01 (a token with Zone:DNS:Edit for the zones) and"
   say "gates by country with MaxMind's GeoLite2 (a license key). Both go into $DIR/secrets, one line each, 0600, owner $MODULE_UID."
+  CF_TOKEN=; PROXY_MAXMIND=
+  [ -z "$EMAIL" ] || secret CF_TOKEN "Cloudflare API token (not shown; empty: later into $DIR/secrets/cloudflare.token)"
+  # aio-full: the key given for the control plane above, asked once
+  if [ -n "$FULL" ] && [ -n "$MAXMIND_ASKED" ]; then PROXY_MAXMIND=$FULL_MAXMIND
+  else secret PROXY_MAXMIND "MaxMind license key (not shown; the control plane's works too; empty: none, or later into $DIR/secrets/maxmind.key)"; fi
   kit reverse-proxy/docker-compose.reverse-proxy.yml; write_new docker-compose.reverse-proxy.yml < "$GOT"
   # docker compose reads the module's file next to the node's from now on,
   # update.sh too
@@ -779,6 +1114,29 @@ $ACME_BLOCK
 $PASS_BLOCK
 YAML
   (umask 077; mkdir -p secrets proxy-state); mkdir -p proxy-logs modules
+  # what is not given here is the operator's to put there (next_steps)
+  SECRETS_LEFT=
+  [ -z "$EMAIL" ] || proxy_secret cloudflare.token "$CF_TOKEN" || SECRETS_LEFT="$DIR/secrets/cloudflare.token"
+  proxy_secret maxmind.key "$PROXY_MAXMIND" || SECRETS_LEFT="${SECRETS_LEFT:+$SECRETS_LEFT and }$DIR/secrets/maxmind.key"
+  CF_TOKEN=; PROXY_MAXMIND=; FULL_MAXMIND=
+}
+
+# proxy_secret NAME VALUE: VALUE as secrets/NAME, one line, 0600, for the
+# module's user (an existing file is kept); false when secrets/NAME is not
+# there afterwards, so that next_steps names it: VALUE empty and no file
+# from before, a run that cannot write there, a link to nothing that
+# write_new refused. On a later run the directory is the module's already:
+# the new file is handed over on its own. (A run that is not root cannot
+# look into the module's directory and names the file all the same.)
+proxy_secret() {
+  if [ -z "$2" ]; then [ -e "secrets/$1" ]; return; fi
+  if [ ! -w secrets ]; then
+    say "   note: secrets is not writable here: put it into $DIR/secrets/$1 yourself"
+    return 1
+  fi
+  (umask 077; printf '%s\n' "$2" | write_new "secrets/$1") || return 1
+  [ -e "secrets/$1" ] || return 1
+  if [ "$(ls -nd secrets | awk '{print $3}')" = "$MODULE_UID" ]; then own "$MODULE_UID" "secrets/$1"; fi
 }
 
 next_steps() {
@@ -809,7 +1167,7 @@ next_steps() {
       say "    through (proxy/reverse-proxy.yaml, passthroughs); the mux serves UDP 443 only. Enroll its node:"
       say "      cd $P && docker compose exec node boundgatectl enroll"
       say "    and confirm it in the admin UI with its roles, reverse-proxy among them, and sign it."
-      say "  * secrets: $P/secrets/cloudflare.token and $P/secrets/maxmind.key, one line each (chmod 600, owner $MODULE_UID)"
+      [ -z "$SECRETS_LEFT" ] || say "  * secrets: $SECRETS_LEFT, one line per file (chmod 600, owner $MODULE_UID)"
       say "  * sites: Reverse Proxy in the admin UI. They keep being served when control plane, hub or mux stop."
       say "  * status:  cd $P && docker compose exec node boundgatectl status   logs: docker compose logs reverse-proxy"
       say "  * firewall: TCP 80 as well; back up $P/state and $P/proxy-state too."
@@ -826,7 +1184,7 @@ next_steps() {
       say "    with reverse-proxy among its roles. Until then the proxy serves its last configuration, if it has one."
     fi
     say "  * the control plane: proxy: {enabled: true} in its control.yaml, or it refuses the role (docs/REVERSE-PROXY.md)"
-    say "  * secrets: $DIR/secrets/cloudflare.token and $DIR/secrets/maxmind.key, one line each (chmod 600, owner $MODULE_UID)"
+    [ -z "$SECRETS_LEFT" ] || say "  * secrets: $SECRETS_LEFT, one line per file (chmod 600, owner $MODULE_UID)"
     say "  * sites: Reverse Proxy in the admin UI; an nginx-waf hosts.toml goes in with Settings > Import, dry run first"
     say "  * status:  docker compose exec node boundgatectl status   (the proxy's revision, nginx, certificates under extra)"
     say "    logs:    docker compose logs reverse-proxy"
@@ -835,6 +1193,10 @@ next_steps() {
   else
     say "  * enroll:  cd $DIR && docker compose exec node boundgatectl enroll"
     say "    compare the fingerprint with the admin UI of https://$NAME, confirm the node with its role and sign it."
+    if [ -n "$NODE_HUB" ]; then
+      say "    Confirm the hub with its public address ${PUBLIC:-(what public_addr in node.yaml should name)} (what clients dial: without it they find no hub)."
+      [ -z "$NODE_EXIT" ] || say "    It asks for exit-node with the prefix 0.0.0.0/0: grant the role and the prefix when you confirm it."
+    fi
     [ -z "$NEW_IDENTITY" ] || say "    this node gave up its old identity: revoke the old node in the admin UI."
     say "  * status:  docker compose exec node boundgatectl status"
     say "  * routing: profile $PROFILE; see it with   docker compose exec node boundgatectl status   (routes, not routed)"
