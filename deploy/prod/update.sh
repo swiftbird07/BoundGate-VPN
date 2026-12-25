@@ -61,7 +61,7 @@ set -eu
 # would start on its release, with whatever that release had to fix.
 # release.sh refuses to tag while the floor of the line it releases is older
 # than that line's last release.
-KIT_FLOOR=v0.5.0
+KIT_FLOOR=v1.0.0
 KIT_FLOOR_STABLE=v0.2.7
 ARGS0=$*   # for the restart as a new script: -q and an action, never anything with spaces
 QUIET=; [ "${1:-}" != "-q" ] || { QUIET=1; shift; }
